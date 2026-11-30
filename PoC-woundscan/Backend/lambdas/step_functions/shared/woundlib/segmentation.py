@@ -110,6 +110,10 @@ BLOB_MIN_COLOUR = 0.30         # mean normalised colour difference; relief-only 
 WOUND_MAX_CONTAINER_FRACTION = 0.60                     # larger = SAM took the plate
 MIN_BLOB_IOU = 0.20
 MIN_BLOB_COVER, MAX_GROWTH = 0.70, 6.0   # or: mask holds >= 70 % of the seed, <= 6x its area
+# The seed can be one part of a wound whose shading varies (a lobe of an irregular
+# cavity), so the best-IoU mask is then partial too. Prefer a mask that holds
+# (nearly) all of the seed, is not much larger and that SAM scores at least as high.
+PARTIAL_COVER, FULL_COVER, FULL_MAX_GROWTH = 0.90, 0.95, 3.0
 RELIEF_NOISE_MM = 0.0          # LiDAR relief below this is ignored
 RELIEF_FLOOR_MM = 0.8          # relief normaliser floor, so flat surfaces add no saliency
 RELIEF_WEIGHT = 1.0
@@ -302,6 +306,7 @@ def choose_by_blob(candidates, blob, container):
     that are (most of) the container itself. Returns (mask, score, iou) or None."""
     best, best_key = None, None
     grown, grown_key = None, None
+    fuller = []                                               # (mask, score, iou, cover, area)
     csum, bsum = container.sum(), max(1, int(blob.sum()))
     for m, score in candidates:
         if m.shape != blob.shape:
@@ -314,16 +319,22 @@ def choose_by_blob(candidates, blob, container):
         inter = (m & blob).sum()
         iou = float(inter / max(1, (m | blob).sum()))
         key = iou + 0.05 * score
+        cover = inter / bsum
         if best_key is None or key > best_key:
-            best, best_key = (m, score, iou), key
+            best, best_key, best_cover = (m, score, iou), key, cover
         # The locator region is a seed, often only the wound's centre (the centre prior
         # trims elongated wounds): also accept a mask that contains it and is not much larger.
-        cover = inter / bsum
         if cover >= MIN_BLOB_COVER and area <= MAX_GROWTH * bsum:
             gkey = cover - 0.02 * area / bsum + 0.05 * score
             if grown_key is None or gkey > grown_key:
                 grown, grown_key = (m, score, iou), gkey
+        if cover >= FULL_COVER and area <= FULL_MAX_GROWTH * bsum:
+            fuller.append((m, score, iou))
     if best is not None and best[2] >= MIN_BLOB_IOU:
+        if best_cover < PARTIAL_COVER:
+            alt = [f for f in fuller if f[1] >= best[1]]
+            if alt:
+                return max(alt, key=lambda f: f[1])
         return best
     return grown
 
