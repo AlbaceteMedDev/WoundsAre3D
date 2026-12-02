@@ -250,11 +250,17 @@ class Scan:
         return self.replace(plane_n=n, plane_d=d, e1=e1, e2=e2)
 
     def with_lid_offset(self, delta_mm):
-        """Raise the reference lid by ``delta_mm`` towards the camera (negative lowers it).
+        """The same scan with the lid ``delta_mm`` above the fitted plane, towards the camera (negative lowers it).
 
-        Applied after the fit: plane-based formulas see ``plane_d + delta``; lid-fitting
-        formulas (curved_lid) add ``delta`` to their own lid. A raised lid adds roughly
-        ``bed_area x delta`` to the volume.
+        This *sets* ``lid_offset_mm``; it does not add to an offset the scan already has
+        (``s.with_lid_offset(0.1).with_lid_offset(0.1).lid_offset_mm`` is 0.1), and
+        ``with_lid_offset(0.0)`` gives back the fitted plane. ``plane_d`` and every derived
+        array (``height_mm``, ``recess_mm``, ``z_plane_mm``, ``area_on_plane_mm2``) already
+        include the offset; lid-fitting formulas (curved_lid, ``fit_lid``) add it to their
+        own lid. A raised lid adds roughly ``bed_area x delta`` to the volume. To move the
+        lid by an amount of your own on a scan that may carry an offset (the bench's lid
+        sweep sets one), measure on ``with_lid_offset(0.0)`` and pass
+        ``shift + scan.lid_offset_mm``.
         """
         return self.replace(lid_offset_mm=float(delta_mm))
 
@@ -308,9 +314,14 @@ class Scan:
         return {k: (ours[k], theirs[k], theirs[k] is not None and ours[k] == theirs[k]) for k in ours}
 
     def frames(self, strict=False):
-        """The five raw frames of this scan (load_frames), when the bundle was found."""
+        """The five raw frames of this scan (load_frames), when load_scan found them."""
         if not self.frames_dir:
-            raise FileNotFoundError("this scan has no frames directory; pass one to load_frames()")
+            raise FileNotFoundError(
+                f"scan {self.scan_id!r} has no raw frames: load_scan found no frame_1_depth.bin in DIR/, DIR/frames/, "
+                "DIR/assets/scans/<scanId>/frames/, DIR/scans/<scanId>/frames/, DIR/<scanId>/frames/ or the work "
+                "directory's frames/. For a real scan, copy the assets bucket's scans/<scanId>/frames/ to "
+                "DIR/frames/ (bucket names: PoC-woundscan/Docs/TECHNICAL_DOCUMENTATION.md, Data Storage), or pass "
+                "a bundle directory to load_frames()")
         return load_frames(self.frames_dir, strict=strict)
 
     def describe(self):
@@ -347,7 +358,8 @@ def find_work_dir(out_dir, scan_id="local-scan"):
     """Directory holding preprocess.npz for ``scan_id``.
 
     Accepts a tests/local_run.py or tests/replay_local.py output (OUT/state/work/<id>/),
-    a copy of the state bucket (OUT/work/<id>/), OUT/<id>/, or a flat directory.
+    a copy of the state bucket (OUT/work/<id>/), OUT/<id>/ (tests/fiducial_scale_check.py's
+    download), or a flat directory (OUT/preprocess.npz).
     """
     cands = [os.path.join(out_dir, "state", "work", scan_id), os.path.join(out_dir, "work", scan_id),
              os.path.join(out_dir, scan_id), out_dir]
@@ -357,17 +369,42 @@ def find_work_dir(out_dir, scan_id="local-scan"):
     raise FileNotFoundError(f"no preprocess.npz for scan {scan_id!r} under {out_dir} (looked in {cands})")
 
 
-def load_scan(out_dir, scan_id="local-scan"):
+def guess_scan_id(out_dir):
+    """The scan id of the one scan under OUT/state/work/, OUT/work/ or OUT/, or None for a flat copy.
+
+    Looks for <id>/preprocess.npz in those three places, in that order, and returns the id
+    when exactly one is found there. Raises ValueError when a place holds several scans
+    (pass the id yourself), and returns None when none is found (a flat copy, which needs
+    no id: find_work_dir uses OUT itself).
+    """
+    for base in (os.path.join(out_dir, "state", "work"), os.path.join(out_dir, "work"), out_dir):
+        if not os.path.isdir(base):
+            continue
+        ids = sorted(s for s in os.listdir(base) if os.path.isfile(os.path.join(base, s, "preprocess.npz")))
+        if len(ids) == 1:
+            return ids[0]
+        if len(ids) > 1:
+            raise ValueError(f"{base} holds {len(ids)} scans ({', '.join(ids[:5])}{', ...' if len(ids) > 5 else ''}); "
+                             "pass the scan id (load_scan(DIR, scan_id), or --scan-id for the bench)")
+    return None
+
+
+def load_scan(out_dir, scan_id=None):
     """Load a pipeline run's intermediates and reported numbers as a Scan.
 
     Needs preprocess.npz and segment.npz. geometry.npz is used when present; otherwise
     the plane is refitted with geometry.measure (deterministic: same RANSAC seed, so the
     same plane). measurements.json, preprocess.json and segment.json are optional.
 
-    For a real scan, copy ``work/<scanId>/`` from the state bucket and
-    ``processed/<scanId>/measurements.json`` from the assets bucket into one directory
-    and pass that directory with ``scan_id=<scanId>``.
+    ``scan_id`` defaults to the one scan ``guess_scan_id`` finds (a local_run.py or
+    replay_local.py output, a copy of the state bucket's work/<scanId>/, or OUT/<scanId>/),
+    and to "local-scan" for a flat directory. For a real scan, copy ``work/<scanId>/`` from
+    the state bucket and ``processed/<scanId>/measurements.json`` from the assets bucket
+    into one directory, and the raw frames (``scans/<scanId>/frames/`` in the assets bucket)
+    into its ``frames/`` subdirectory if a formula needs them.
     """
+    if scan_id is None:
+        scan_id = guess_scan_id(out_dir) or "local-scan"
     work = find_work_dir(out_dir, scan_id)
     with np.load(os.path.join(work, "preprocess.npz"), allow_pickle=False) as z:
         depth_m = z["depth_m"]
@@ -458,6 +495,9 @@ class Frame:
 
 def find_frames_dir(bundle_dir, scan_id=None):
     """Directory holding frame_1_depth.bin: a capture bundle, RAW/<scanId>/frames, or a run's OUT."""
+    if not bundle_dir:
+        raise FileNotFoundError("no frames directory given (a Scan's frames_dir is None when load_scan found no "
+                                "raw frames; see Scan.frames)")
     cands = [bundle_dir, os.path.join(bundle_dir, "frames")]
     if scan_id:
         cands += [os.path.join(bundle_dir, scan_id, "frames"),

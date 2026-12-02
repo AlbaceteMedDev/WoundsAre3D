@@ -16,9 +16,9 @@ Two families:
 
   (``synthetic_truth``), cross-checked by a fine ray-cast frustum sum.
 
-* ``twin`` - digital twins of the printed phantoms P1-P9 (docs/phantoms). The cavity
-  of each is the analytic surface defined in docs/phantoms/make_phantoms_step.py, cut
-  into a flat skin surface (a 60 mm-radius cylinder for P9), and every depth pixel is
+* ``twin`` - digital twins of the printed phantoms P1-P5 and P7-P9 (docs/phantoms). The
+  cavity of each is the analytic surface defined in docs/phantoms/make_phantoms_step.py,
+  cut into a flat skin surface (a 60 mm-radius cylinder for P9), and every depth pixel is
   found by true ray casting. As printed, the skin is the top of an 80 mm block standing
   on a table (``block_mm=0`` gives unbounded skin instead), so a 20 mm ring around the
   wider cavities runs off the block, as it will on a real scan. Truth is
@@ -26,6 +26,12 @@ Two families:
   real scan of the printed part. ``twin_geometry_check`` integrates the analytic height
   field to prove the definitions match that file; ``visible_volume`` gives the part of
   the cavity one camera can see (less than the truth when steep walls hide some of it).
+
+The phantom truth (geometry and truth fields of truth_step.json and truth_lifelike.json)
+is read from $VOLUME_LAB_PHANTOMS if set, else from the repository's docs/phantoms, else
+from the copy bundled in volume_lab/phantoms (``phantoms_dir``), so the toolkit also works
+in a copy of PoC-woundscan alone. ``write_bundled_truth`` refreshes that copy, and a test
+checks it still matches docs/phantoms.
 
 Options on every scene: camera distance, tilt and rotation; depth noise; random
 confidence dropouts; a contiguous invalid hole (specular glare); and a LiDAR depth
@@ -87,43 +93,103 @@ DEFAULT_SCENES = ["ellipse-42x29x6", "round-30x30x4", "long-60x20x3", "P1", "P3"
 TWIN_DEFAULTS = dict(distance_mm=200.0, tilt_deg=8.0, rot_deg=20.0)
 
 
-# ============================================================================ files
+# ============================================================================ phantom truth
+
+REPO_ROOT = os.path.dirname(os.path.dirname(BACKEND_DIR))                  # PoC-woundscan's parent
+BUNDLED_PHANTOMS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "phantoms")
+TRUTH_FILES = ("truth_step.json", "truth_lifelike.json")
+# The geometry and truth fields volume_lab uses, per truth file. volume_lab/phantoms holds
+# exactly these fields of every record with a truth volume (write_bundled_truth).
+BUNDLED_TRUTH_FIELDS = {
+    "truth_step.json": ("id", "geometry", "height_mm", "cavity_volume_mm3", "opening_area_mm2", "opening_area_note",
+                        "skin_area_mm2", "max_depth_mm", "truth_note", "with_lid", "chamber_volume_mm3",
+                        "chamber_area_mm2", "chamber_depth_mm"),
+    "truth_lifelike.json": ("id", "name", "wound", "block_mm", "skin_plane_z_mm", "volume_mm3", "total_volume_mm3",
+                            "undermining", "area_mm2", "perimeter_mm", "length_mm", "width_mm", "longest_mm",
+                            "longest_angle_deg", "width_across_longest_mm", "max_depth_mm", "bed_surface_area_mm2"),
+}
+
+
+def repo_phantoms_dir():
+    """docs/phantoms at the root of the repository that holds this package, or None."""
+    d = os.path.join(REPO_ROOT, "docs", "phantoms")
+    return d if os.path.exists(os.path.join(d, "truth_step.json")) else None
+
 
 def phantoms_dir():
-    """docs/phantoms of this repository (or $VOLUME_LAB_PHANTOMS)."""
+    """Directory the phantom truth is read from.
+
+    In this order: $VOLUME_LAB_PHANTOMS when set, the repository's docs/phantoms when
+    found, else the copy bundled with the package (volume_lab/phantoms).
+    """
     env = os.environ.get("VOLUME_LAB_PHANTOMS")
     if env:
+        if not os.path.exists(os.path.join(env, "truth_step.json")):
+            raise FileNotFoundError(f"VOLUME_LAB_PHANTOMS={env} holds no truth_step.json; unset it to use "
+                                    "docs/phantoms or the copy bundled in volume_lab/phantoms")
         return env
-    d = BACKEND_DIR
-    for _ in range(6):
-        cand = os.path.join(d, "docs", "phantoms")
-        if os.path.exists(os.path.join(cand, "truth_step.json")):
-            return cand
-        d = os.path.dirname(d)
-    raise FileNotFoundError("docs/phantoms/truth_step.json not found above PoC-woundscan/Backend; "
-                            "set VOLUME_LAB_PHANTOMS to the directory that holds it")
+    return repo_phantoms_dir() or BUNDLED_PHANTOMS_DIR
 
 
 _TRUTH_CACHE = {}
 
 
-def phantom_truth(pid):
-    """The truth record of a printed part: truth_step.json (P*, L*) or truth_lifelike.json (W*)."""
-    if not _TRUTH_CACHE:
-        d = phantoms_dir()
-        for fn in ("truth_step.json", "truth_lifelike.json"):
+def load_truth(d=None):
+    """{id: record} from the truth files in ``d`` (default ``phantoms_dir()``); records gain ``_file``."""
+    d = os.path.abspath(d or phantoms_dir())
+    if d not in _TRUTH_CACHE:
+        recs = {}
+        for fn in TRUTH_FILES:
             p = os.path.join(d, fn)
             if os.path.exists(p):
                 with open(p) as f:
                     for row in json.load(f):
-                        _TRUTH_CACHE[row["id"]] = dict(row, _file=fn)
-    if pid not in _TRUTH_CACHE:
-        raise KeyError(f"{pid} is not in the phantom truth files")
-    return _TRUTH_CACHE[pid]
+                        recs[row["id"]] = dict(row, _file=fn)
+        _TRUTH_CACHE[d] = recs
+    return _TRUTH_CACHE[d]
+
+
+def phantom_truth(pid):
+    """The truth record of a printed part: truth_step.json (P*) or truth_lifelike.json (W*)."""
+    recs = load_truth()
+    if pid not in recs:
+        raise KeyError(f"{pid} is not in the phantom truth files in {phantoms_dir()}")
+    return recs[pid]
+
+
+def bundled_truth_records(src_dir):
+    """What volume_lab/phantoms must hold for the truth files in ``src_dir``: {file name: [record, ...]}.
+
+    Every record with a truth volume (P1-P10, W1-W8), reduced to ``BUNDLED_TRUTH_FIELDS``.
+    """
+    out = {}
+    for fn, keep in BUNDLED_TRUTH_FIELDS.items():
+        with open(os.path.join(src_dir, fn)) as f:
+            rows = json.load(f)
+        out[fn] = [{k: r[k] for k in keep if k in r} for r in rows if "cavity_volume_mm3" in r or "volume_mm3" in r]
+    return out
+
+
+def write_bundled_truth(src_dir=None, dst_dir=BUNDLED_PHANTOMS_DIR):
+    """Refresh the bundled copy (volume_lab/phantoms) from docs/phantoms after the truth files change."""
+    src_dir = src_dir or repo_phantoms_dir()
+    if src_dir is None:
+        raise FileNotFoundError("docs/phantoms not found at the repository root; pass src_dir")
+    os.makedirs(dst_dir, exist_ok=True)
+    for fn, rows in bundled_truth_records(src_dir).items():
+        with open(os.path.join(dst_dir, fn), "w") as f:
+            json.dump(rows, f, indent=1)
+            f.write("\n")
+    _TRUTH_CACHE.pop(os.path.abspath(dst_dir), None)
 
 
 def truth_volume_mm3(pid):
-    """Truth volume for a part id: cavity_volume_mm3 (P1-P10) or volume_mm3 (W1-W8, visible part)."""
+    """Truth volume for a part id: cavity_volume_mm3 (P1-P10) or volume_mm3 (W1-W8, visible part).
+
+    P10's cavity_volume_mm3 includes an undermined pocket no single camera view sees (its
+    ``with_lid`` entry splits it into visible and hidden); W4's volume_mm3 leaves its pocket
+    out (``total_volume_mm3`` includes it).
+    """
     t = phantom_truth(pid)
     return float(t["cavity_volume_mm3"] if "cavity_volume_mm3" in t else t["volume_mm3"])
 
@@ -153,6 +219,7 @@ class Scene:
 
     @property
     def variant(self):
+        """What differs from the scene's defaults, e.g. ``noise=0 dist=150``: shown in labels and cache names."""
         bits = []
         if self.noise_mm != 0.4:
             bits.append(f"noise={self.noise_mm:g}")
@@ -164,6 +231,18 @@ class Scene:
             bits.append(f"k={self.scale_k:g}")
         if self.seed != 1:
             bits.append(f"seed={self.seed}")
+        if self.family == "synthetic" and self.name in SYNTHETIC_PRESETS:
+            L, W, D, dist, tilt, rot = (float(v) for v in SYNTHETIC_PRESETS[self.name])
+            if (self.length_mm, self.width_mm, self.depth_mm) != (L, W, D):
+                bits.append(f"size={self.length_mm:g}x{self.width_mm:g}x{self.depth_mm:g}")
+        else:
+            dist, tilt, rot = TWIN_DEFAULTS["distance_mm"], TWIN_DEFAULTS["tilt_deg"], TWIN_DEFAULTS["rot_deg"]
+        if self.distance_mm != dist:
+            bits.append(f"dist={self.distance_mm:g}")
+        if self.tilt_deg != tilt:
+            bits.append(f"tilt={self.tilt_deg:g}")
+        if self.rot_deg != rot:
+            bits.append(f"rot={self.rot_deg:g}")
         if self.family == "twin" and self.block_mm != PHANTOM_BLOCK_MM:
             bits.append(f"block={self.block_mm:g}")
         return " ".join(bits)

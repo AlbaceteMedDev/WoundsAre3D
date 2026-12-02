@@ -1,0 +1,200 @@
+[
+ {
+  "id": "P1",
+  "geometry": {
+   "kind": "hemisphere",
+   "R": 15.0,
+   "height": 19.0
+  },
+  "height_mm": 19.0,
+  "cavity_volume_mm3": 7068.583,
+  "opening_area_mm2": 706.858,
+  "max_depth_mm": 15.0
+ },
+ {
+  "id": "P2",
+  "geometry": {
+   "kind": "hemisphere",
+   "R": 25.0,
+   "height": 29.0
+  },
+  "height_mm": 29.0,
+  "cavity_volume_mm3": 32724.923,
+  "opening_area_mm2": 1963.495,
+  "max_depth_mm": 25.0
+ },
+ {
+  "id": "P3",
+  "geometry": {
+   "kind": "cone",
+   "R": 20.0,
+   "h": 10.0,
+   "height": 14.0
+  },
+  "height_mm": 14.0,
+  "cavity_volume_mm3": 4188.79,
+  "opening_area_mm2": 1256.637,
+  "max_depth_mm": 10.0
+ },
+ {
+  "id": "P4",
+  "geometry": {
+   "kind": "paraboloid",
+   "a": 30.0,
+   "b": 20.0,
+   "h": 12.0,
+   "height": 16.0
+  },
+  "height_mm": 16.0,
+  "cavity_volume_mm3": 11309.734,
+  "opening_area_mm2": 1884.956,
+  "max_depth_mm": 12.0
+ },
+ {
+  "id": "P5",
+  "geometry": {
+   "kind": "paraboloid",
+   "a": 12.0,
+   "b": 8.0,
+   "h": 4.0,
+   "height": 9.0
+  },
+  "height_mm": 9.0,
+  "cavity_volume_mm3": 603.186,
+  "opening_area_mm2": 301.593,
+  "max_depth_mm": 4.0
+ },
+ {
+  "id": "P6",
+  "geometry": {
+   "kind": "flat",
+   "height": 9.0
+  },
+  "height_mm": 9.0,
+  "cavity_volume_mm3": 0.0,
+  "opening_area_mm2": 0.0,
+  "max_depth_mm": 0.0
+ },
+ {
+  "id": "P7",
+  "geometry": {
+   "kind": "lobed",
+   "R0": 18.0,
+   "h": 9.0,
+   "height": 13.0,
+   "lobes": [
+    [
+     3,
+     0.18,
+     0.0
+    ],
+    [
+     5,
+     0.1,
+     0.7
+    ]
+   ]
+  },
+  "height_mm": 13.0,
+  "cavity_volume_mm3": 4677.547,
+  "opening_area_mm2": 1039.455,
+  "max_depth_mm": 9.0
+ },
+ {
+  "id": "P8",
+  "geometry": {
+   "kind": "stadium",
+   "R": 9.0,
+   "seg": 40.0,
+   "h": 8.0,
+   "height": 12.0
+  },
+  "height_mm": 12.0,
+  "cavity_volume_mm3": 4857.876,
+  "opening_area_mm2": 974.469,
+  "max_depth_mm": 8.0
+ },
+ {
+  "id": "P9",
+  "geometry": {
+   "kind": "paraboloid",
+   "a": 25.0,
+   "b": 18.0,
+   "h": 10.0,
+   "cyl": 60.0,
+   "key_axis": "y",
+   "height": 22.0
+  },
+  "height_mm": 22.0,
+  "cavity_volume_mm3": 7068.583,
+  "opening_area_mm2": 1413.717,
+  "opening_area_note": "plan view; measured on the cylindrical skin the same opening is skin_area_mm2",
+  "skin_area_mm2": 1446.595,
+  "max_depth_mm": 10.0
+ },
+ {
+  "id": "P10",
+  "geometry": {
+   "kind": "cylwell",
+   "R": 20.0,
+   "h": 12.0,
+   "pocket_r": 28.2,
+   "pocket_d": 3.0,
+   "height": 19.0
+  },
+  "height_mm": 19.0,
+  "cavity_volume_mm3": 16436.813,
+  "opening_area_mm2": 452.389,
+  "max_depth_mm": 15.0,
+  "truth_note": "with lid L1 or L2 seated; with_lid has the rest",
+  "with_lid": {
+   "L1": {
+    "depth": 15.0,
+    "area": 452.389,
+    "volume": 16436.813,
+    "visible": 6785.84,
+    "hidden": 9650.973,
+    "undermined_area": 804.248,
+    "extent_by_clock_mm": [
+     8.0,
+     8.0,
+     8.0,
+     8.0,
+     8.0,
+     8.0,
+     8.0,
+     8.0,
+     8.0,
+     8.0,
+     8.0,
+     8.0
+    ]
+   },
+   "L2": {
+    "depth": 15.0,
+    "area": 452.389,
+    "volume": 16436.813,
+    "visible": 6785.84,
+    "hidden": 9650.973,
+    "undermined_area": 804.248,
+    "extent_by_clock_mm": [
+     7.079,
+     4.313,
+     2.578,
+     2.0,
+     2.578,
+     4.313,
+     7.079,
+     10.313,
+     12.97,
+     14.0,
+     12.97,
+     10.313
+    ]
+   }
+  },
+  "chamber_volume_mm3": 15079.645,
+  "chamber_area_mm2": 1256.637,
+  "chamber_depth_mm": 12.0
+ }
+]

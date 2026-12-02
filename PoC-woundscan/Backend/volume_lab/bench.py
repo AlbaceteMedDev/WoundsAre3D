@@ -12,7 +12,8 @@ formula and prints a scoreboard. Examples::
 
 Outputs (scoreboard.txt, results.json and, with --csv, a CSV) go to --out, or
 $VOLUME_LAB_OUT, or <temp dir>/volume_lab/out. Rendered scenes and pipeline runs are
-cached in --cache, $VOLUME_LAB_CACHE or <temp dir>/volume_lab/cache.
+cached in --cache, $VOLUME_LAB_CACHE or <temp dir>/volume_lab/cache (several MB per run;
+delete it whenever you like).
 """
 
 from __future__ import annotations
@@ -34,7 +35,7 @@ import numpy as np
 from . import BACKEND_DIR, __version__
 from . import formulas as F
 from . import scenes as S
-from .scan import load_scan
+from .scan import guess_scan_id, load_scan
 
 SWEEPS = {
     "scale": ("scale_k", [0.97, 1.00, 1.03]),
@@ -49,8 +50,22 @@ def default_dir(kind):
     return env or os.path.join(tempfile.gettempdir(), "volume_lab", kind)
 
 
+def _repo_root():
+    """The git checkout that holds this package (the nearest parent with a .git entry), or None."""
+    d = BACKEND_DIR
+    while True:
+        if os.path.exists(os.path.join(d, ".git")):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            return None
+        d = parent
+
+
 def _inside_repo(path):
-    repo = os.path.dirname(os.path.dirname(BACKEND_DIR))        # PoC-woundscan's parent
+    repo = _repo_root()
+    if repo is None:                                           # a copy outside git: nothing to protect
+        return False
     path = os.path.abspath(path)
     return path == repo or path.startswith(repo + os.sep)
 
@@ -123,9 +138,11 @@ def score_runs(runs, formulas, lid_offsets=None):
     """Load each completed run and apply every formula. Returns row dicts."""
     rows = []
     for st in runs:
-        base = {"label": st["label"], "scene": st["scene"]["name"], "family": st["scene"]["family"],
-                "seed": st["scene"]["seed"], "noise_mm": st["scene"]["noise_mm"], "dropout": st["scene"]["dropout"],
-                "hole_mm": st["scene"]["hole_mm"], "scale_k": st["scene"]["scale_k"], "truth_mm3": st["truth_mm3"],
+        sc = st["scene"]
+        base = {"label": st["label"], "scene": sc["name"], "family": sc["family"], "seed": sc["seed"],
+                "distance_mm": sc["distance_mm"], "tilt_deg": sc["tilt_deg"], "rot_deg": sc["rot_deg"],
+                "noise_mm": sc["noise_mm"], "dropout": sc["dropout"], "hole_mm": sc["hole_mm"],
+                "scale_k": sc["scale_k"], "truth_mm3": st["truth_mm3"],
                 "status": st["status"], "error": st.get("error"), "out_dir": st["out_dir"]}
         if st["status"] != "COMPLETE":
             rows.append(dict(base, lid_offset_mm=0.0, volumes={}, reported={}))
@@ -145,6 +162,11 @@ def score_runs(runs, formulas, lid_offsets=None):
 
 def _fmt(v, spec="9.1f", width=9):
     return f"{v:{spec}}" if v is not None and not (isinstance(v, float) and math.isnan(v)) else "-".rjust(width)
+
+
+def _name_width(names, minimum=22):
+    """Width of a name column: at least ``minimum``, and two more than the longest name."""
+    return max(minimum, max((len(n) for n in names), default=0) + 2)
 
 
 def _widths(names):
@@ -201,14 +223,15 @@ def summarise(rows, names):
 
 def summary_table(rows, names):
     s = summarise(rows, names)
+    nw = _name_width(names)
     lines = ["Per formula (signed % error over scenes)",
-             f"{'formula':<22s}{'n':>4s}{'mean':>9s}{'sd':>8s}{'worst':>9s}{'mean |e|':>10s}"]
+             f"{'formula':<{nw}s}{'n':>4s}{'mean':>9s}{'sd':>8s}{'worst':>9s}{'mean |e|':>10s}"]
     for n in names:
         v = s[n]
         if not v.get("n"):
-            lines.append(f"{n:<22s}{0:>4d}       -")
+            lines.append(f"{n:<{nw}s}{0:>4d}       -")
             continue
-        lines.append(f"{n:<22s}{v['n']:>4d}{v['mean_pct']:+9.2f}{v['sd_pct']:8.2f}{v['worst_pct']:+9.2f}"
+        lines.append(f"{n:<{nw}s}{v['n']:>4d}{v['mean_pct']:+9.2f}{v['sd_pct']:8.2f}{v['worst_pct']:+9.2f}"
                      f"{v['mean_abs_pct']:10.2f}")
     return "\n".join(lines)
 
@@ -256,7 +279,13 @@ def sweep_table(kind, rows, names, values):
     lines.append("")
     if kind == "scale":
         lines.append("V(k) / V(1) divided by k^3, per scene (1.000 = the volume scales exactly as k^3)")
-        lines.append(f"{'scene':<18s}{'k':>6s}" + "".join(f"{n:>{w}s}" for n, w in zip(names, ws)))
+        multi = len({r["seed"] for r in rows}) > 1
+
+        def lab(r):
+            return r["scene"] + (f" seed={r['seed']}" if multi else "")
+
+        slw = _name_width([lab(r) for r in rows], 18)
+        lines.append(f"{'scene':<{slw}s}{'k':>6s}" + "".join(f"{n:>{w}s}" for n, w in zip(names, ws)))
         ref = {(r["scene"], r["seed"]): r for r in rows if r.get("scale_k") == 1.0 and r["status"] == "COMPLETE"}
         for r in rows:
             if r["status"] != "COMPLETE" or r["scale_k"] == 1.0 or (r["scene"], r["seed"]) not in ref:
@@ -266,15 +295,16 @@ def sweep_table(kind, rows, names, values):
             for n, w in zip(names, ws):
                 a, b = r["volumes"].get(n), r1["volumes"].get(n)
                 cells.append(_fmt(a / b / k ** 3 if a is not None and b else None, f"{w}.4f", w))
-            lines.append(f"{r['scene']:<18s}{k:6.2f}" + "".join(cells))
+            lines.append(f"{lab(r):<{slw}s}{k:6.2f}" + "".join(cells))
     if kind == "lid":
         lines.append("dV/d(offset), the slope of a straight-line fit over the offsets, divided by the bed area "
                      "(1.000 = V changes by area x offset)")
-        lines.append(f"{'scene':<18s}{'area mm2':>10s}" + "".join(f"{n:>{w}s}" for n, w in zip(names, ws)))
         groups = {}
         for r in rows:
             if r["status"] == "COMPLETE":
                 groups.setdefault(r["label"], []).append(r)
+        glw = _name_width(list(groups), 18)
+        lines.append(f"{'scene':<{glw}s}{'area mm2':>10s}" + "".join(f"{n:>{w}s}" for n, w in zip(names, ws)))
         for label, rs in groups.items():
             offs = np.array([r["lid_offset_mm"] for r in rs])
             cells = []
@@ -285,29 +315,39 @@ def sweep_table(kind, rows, names, values):
                     continue
                 slope = float(np.polyfit(offs, np.array(vs), 1)[0])
                 cells.append(_fmt(slope / rs[0]["bed_area_mm2"], f"{w}.3f", w))
-            lines.append(f"{label:<18s}{rs[0]['bed_area_mm2']:10.1f}" + "".join(cells))
+            lines.append(f"{label:<{glw}s}{rs[0]['bed_area_mm2']:10.1f}" + "".join(cells))
     return "\n".join(lines)
 
 
 # ============================================================================ scan mode
 
-def _guess_scan_id(d):
-    work = os.path.join(d, "state", "work")
-    if os.path.isdir(work):
-        subs = sorted(os.listdir(work))
-        if len(subs) == 1:
-            return subs[0]
-    return "local-scan"
+def _truth_notes(pid):
+    """Warnings about what one camera view can see of a phantom's truth volume (P10, W4)."""
+    rec = S.phantom_truth(pid)
+    lid = (rec.get("with_lid") or {}).get("L1") or {}
+    if lid.get("hidden"):                       # P10: cavity_volume_mm3 includes the undermined pocket
+        return [f"warning: {lid['hidden']:.1f} mm3 ({100 * lid['hidden'] / lid['volume']:.1f} %) of {pid}'s cavity is "
+                f"hidden under the rim, so one camera view can see at most {lid['visible']:.1f} mm3; score a "
+                f"single-view formula against that with --truth-mm3 {lid['visible']:.1f}"]
+    if rec.get("total_volume_mm3"):            # W-series: volume_mm3 is the visible part
+        return [f"note: {pid}'s volume_mm3 is the part one camera view can see; with its undermined pocket the "
+                f"cavity holds {rec['total_volume_mm3']:.1f} mm3"]
+    return []
 
 
 def run_scan_mode(args, formulas, log):
-    sid = args.scan_id or _guess_scan_id(args.scan)
+    try:
+        sid = args.scan_id or guess_scan_id(args.scan) or "local-scan"
+    except ValueError as e:                     # several scans in DIR
+        raise SystemExit(f"error: {e}")
     scan = load_scan(args.scan, sid)
     truth = args.truth_mm3
     truth_src = "--truth-mm3" if truth is not None else None
+    notes = []
     if truth is None and args.truth_id:
         truth = S.truth_volume_mm3(args.truth_id)
         truth_src = f"{args.truth_id} ({S.phantom_truth(args.truth_id)['_file']})"
+        notes = _truth_notes(args.truth_id)
     out = [f"volume_lab {__version__} scan {args.scan} (scan id {sid})", "",
            f"pipeline: segmentation {scan.segmentation_method}, best frame {scan.best_frame}, "
            f"grid {scan.w}x{scan.h}, wound {int(scan.wound.sum())} px "
@@ -319,17 +359,19 @@ def run_scan_mode(args, formulas, log):
            ""]
     if truth is not None:
         out.append(f"truth {truth:.1f} mm3 from {truth_src}")
-    out.append(f"{'formula':<22s}{'volume mm3':>12s}{'error %':>10s}   description")
+    out += notes
+    nw = _name_width([n for n, _ in formulas])
+    out.append(f"{'formula':<{nw}s}{'volume mm3':>12s}{'error %':>10s}   description")
     vals = evaluate(scan, formulas)
     for n, f in formulas:
         v = vals.get(n)
-        out.append(f"{n:<22s}{_fmt(v, '12.1f', 12)}{_fmt(err_pct(v, truth), '+10.2f', 10)}   {F.describe(f)}")
+        out.append(f"{n:<{nw}s}{_fmt(v, '12.1f', 12)}{_fmt(err_pct(v, truth), '+10.2f', 10)}   {F.describe(f)}")
     if vals.get("_errors"):
         out.append("formula errors: " + json.dumps(vals["_errors"]))
     unc = []
     if not args.no_uncertainty:
         out += ["", f"Monte Carlo uncertainty (n={args.mc_n}, sigma_k={args.sigma_k}, lid bootstrap, LiDAR noise)"]
-        out.append(f"{'formula':<22s}{'nominal':>10s}{'mean':>10s}{'sd':>9s}{'2.5%':>10s}{'97.5%':>10s}   "
+        out.append(f"{'formula':<{nw}s}{'nominal':>10s}{'mean':>10s}{'sd':>9s}{'2.5%':>10s}{'97.5%':>10s}   "
                    "sd from: scale / lid / noise")
         for n in args.mc_formulas.split(","):
             if n not in dict(formulas):
@@ -338,13 +380,14 @@ def run_scan_mode(args, formulas, log):
             r["formula"] = n
             unc.append(r)
             bd = r.get("breakdown_sd_mm3", {})
-            out.append(f"{n:<22s}{r['nominal_mm3']:10.1f}{r['mean_mm3']:10.1f}{r['sd_mm3']:9.1f}"
+            out.append(f"{n:<{nw}s}{r['nominal_mm3']:10.1f}{r['mean_mm3']:10.1f}{r['sd_mm3']:9.1f}"
                        f"{r['ci95_mm3'][0]:10.1f}{r['ci95_mm3'][1]:10.1f}   "
                        f"{bd.get('scale', 0):.1f} / {bd.get('lid', 0):.1f} / {bd.get('noise', 0):.1f}  "
                        f"(noise {r['settings']['noise_mm_lidar_px']:.3f} mm per LiDAR px, {r['seconds']} s)")
     text = "\n".join(out)
     log(text)
-    return text, {"scan": scan.describe(), "truth_mm3": truth, "volumes": vals, "uncertainty": unc}
+    return text, {"scan": scan.describe(), "truth_mm3": truth, "truth_notes": notes, "volumes": vals,
+                  "uncertainty": unc}
 
 
 # ============================================================================ main
@@ -365,16 +408,20 @@ def build_parser():
     p.add_argument("--distance", type=float, default=None, help="camera distance in mm for every scene")
     p.add_argument("--tilt", type=float, default=None, help="camera tilt in degrees for every scene")
     p.add_argument("--visible", action="store_true", help="also report the camera-visible volume of the twins")
-    p.add_argument("--uncertainty", action="store_true", help="Monte Carlo uncertainty of frustum and curved_lid")
+    p.add_argument("--uncertainty", action="store_true",
+                   help="Monte Carlo uncertainty of the --mc-formulas on every scene (slow for slow formulas)")
     p.add_argument("--out", default=None, help="output directory (default $VOLUME_LAB_OUT or a temp dir)")
     p.add_argument("--csv", default=None, help="also write every row to this CSV file")
     p.add_argument("--cache", default=None, help="scene/run cache (default $VOLUME_LAB_CACHE or a temp dir)")
     p.add_argument("--no-cache", action="store_true", help="re-render and re-run everything")
     p.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1), help="parallel pipeline runs")
     p.add_argument("--scan", default=None, help="score the formulas on an existing pipeline output directory")
-    p.add_argument("--scan-id", default=None, help="scan id inside --scan (default: guessed)")
+    p.add_argument("--scan-id", default=None,
+                   help="scan id inside --scan (default: the one scan in DIR/state/work/, DIR/work/ or DIR/; "
+                        "a flat copy needs none)")
     p.add_argument("--truth-mm3", type=float, default=None, help="true volume for --scan")
-    p.add_argument("--truth-id", default=None, help="phantom id for --scan truth (P1-P10 or W1-W8)")
+    p.add_argument("--truth-id", default=None,
+                   help="phantom id for --scan truth (P1-P10 or W1-W8; P10 includes a pocket one view cannot see)")
     p.add_argument("--no-uncertainty", action="store_true", help="skip Monte Carlo in --scan mode")
     p.add_argument("--mc-n", type=int, default=200, help="Monte Carlo samples")
     p.add_argument("--mc-formulas", default="frustum,curved_lid", help="formulas to give an uncertainty")
@@ -403,7 +450,8 @@ def main(argv=None, log=print):
     os.makedirs(out_dir, exist_ok=True)
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     meta = {"date": stamp, "volume_lab": __version__, "python": platform.python_version(), "numpy": np.__version__,
-            "argv": sys.argv[1:] if argv is None else list(argv), "formulas": names}
+            "argv": sys.argv[1:] if argv is None else list(argv), "formulas": names,
+            "phantom_truth_dir": S.phantoms_dir()}
 
     if args.scan:
         text, res = run_scan_mode(args, formulas, log)
@@ -425,7 +473,8 @@ def main(argv=None, log=print):
             continue
         plan[kind] = [sc for v in values for sc in make_scenes(scene_names, args, seeds, **{param: v})]
     all_scenes = [sc for group in plan.values() for sc in group]
-    log(f"volume_lab {__version__}: {len(set(all_scenes))} scene runs, {len(formulas)} formulas, cache {cache_dir}")
+    log(f"volume_lab {__version__}: {len(set(all_scenes))} scene runs, {len(formulas)} formulas, cache {cache_dir}, "
+        f"phantom truth from {meta['phantom_truth_dir']}")
     status = dict(zip(all_scenes, run_scenes(all_scenes, cache_dir, args.jobs, args.no_cache, log)))
 
     visible = {}
@@ -463,26 +512,32 @@ def main(argv=None, log=print):
             f"{v:g}": summarise([r for r in rows if r.get(param, 0.0) == v], names) for v in values}}
 
     if args.uncertainty:
+        mc_names = [n for n in args.mc_formulas.split(",") if n in dict(formulas)]
+        lw, fw = _name_width([r["label"] for r in base_rows]), _name_width(mc_names, 14)
         report.append("\nMonte Carlo uncertainty (n=%d, sigma_k=%g; lid bootstrap; LiDAR-resolution noise)"
                       % (args.mc_n, args.sigma_k))
-        report.append(f"{'scene':<22s}{'formula':<14s}{'nominal':>10s}{'mean':>10s}{'sd':>9s}{'2.5%':>10s}"
+        report.append(f"{'scene':<{lw}s}{'formula':<{fw}s}{'nominal':>10s}{'mean':>10s}{'sd':>9s}{'2.5%':>10s}"
                       f"{'97.5%':>10s}{'truth':>10s}  in 95%?")
+        n_in = n_all = 0
         for r in base_rows:
             if r["status"] != "COMPLETE":
                 continue
             scan = load_scan(r["out_dir"])
-            for n in args.mc_formulas.split(","):
-                if n not in dict(formulas):
-                    continue
+            for n in mc_names:
                 u = F.with_uncertainty(dict(formulas)[n], scan, n=args.mc_n, sigma_k=args.sigma_k)
+                log(f"  Monte Carlo {r['label']}, {n}: {u['seconds']:.1f} s")
                 inside = u["ci95_mm3"][0] <= r["truth_mm3"] <= u["ci95_mm3"][1]
-                report.append(f"{r['label']:<22s}{n:<14s}{u['nominal_mm3']:10.1f}{u['mean_mm3']:10.1f}"
+                n_in, n_all = n_in + inside, n_all + 1
+                report.append(f"{r['label']:<{lw}s}{n:<{fw}s}{u['nominal_mm3']:10.1f}{u['mean_mm3']:10.1f}"
                               f"{u['sd_mm3']:9.1f}{u['ci95_mm3'][0]:10.1f}{u['ci95_mm3'][1]:10.1f}"
                               f"{r['truth_mm3']:10.1f}  {'yes' if inside else 'no'}")
                 r.setdefault("uncertainty", {})[n] = u
+        report.append(f"the 95 % interval holds the truth on {n_in} of {n_all}; it covers random errors only, "
+                      "not a formula's bias (LIDAR_VOLUME_GUIDE.md, section 6.9)")
 
     report.append("\nFormulas")
-    report += [f"  {n:<20s}{F.describe(f)}" for n, f in formulas]
+    nw = _name_width(names, 20)
+    report += [f"  {n:<{nw}s}{F.describe(f)}" for n, f in formulas]
     report.append(f"total {time.time() - t_start:.1f} s; outputs in {out_dir}")
     text = "\n".join(report)
     log(text)
@@ -510,9 +565,9 @@ def _cached_visible(scene, cache_dir):
 def write_csv(path, rows, names):
     d = os.path.dirname(os.path.abspath(path))
     os.makedirs(d, exist_ok=True)
-    cols = ["sweep", "label", "scene", "family", "seed", "noise_mm", "dropout", "hole_mm", "scale_k", "lid_offset_mm",
-            "status", "truth_mm3", "formula", "volume_mm3", "error_pct", "reported_depth_mm", "reported_bed_area_cm2",
-            "segmentation"]
+    cols = ["sweep", "label", "scene", "family", "seed", "distance_mm", "tilt_deg", "rot_deg", "noise_mm", "dropout",
+            "hole_mm", "scale_k", "lid_offset_mm", "status", "truth_mm3", "formula", "volume_mm3", "error_pct",
+            "reported_depth_mm", "reported_bed_area_cm2", "segmentation"]
     with open(path, "w", newline="") as f:
         wr = csv.writer(f)
         wr.writerow(cols)
@@ -520,7 +575,8 @@ def write_csv(path, rows, names):
             rep = r.get("reported") or {}
             for n in names:
                 v = (r.get("volumes") or {}).get(n)
-                wr.writerow([r.get("sweep"), r["label"], r["scene"], r["family"], r["seed"], r["noise_mm"],
+                wr.writerow([r.get("sweep"), r["label"], r["scene"], r["family"], r["seed"], r["distance_mm"],
+                             r["tilt_deg"], r["rot_deg"], r["noise_mm"],
                              r["dropout"], r["hole_mm"], r["scale_k"], r.get("lid_offset_mm", 0.0), r["status"],
                              r["truth_mm3"], n,
                              "" if v is None else round(v, 3), "" if err_pct(v, r["truth_mm3"]) is None

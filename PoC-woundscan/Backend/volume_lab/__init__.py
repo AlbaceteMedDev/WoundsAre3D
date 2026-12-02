@@ -7,11 +7,15 @@ what they need to design one and prove it:
                  five raw frames of a capture bundle (``load_frames``);
 * ``formulas`` - reference volume formulas, a registry, and Monte Carlo uncertainty;
 * ``scenes``   - synthetic capture bundles with an exact known volume, including
-                 digital twins of the printed phantoms P1-P9;
+                 digital twins of the printed phantoms P1-P5 and P7-P9 (their truth is
+                 read from docs/phantoms, or from the copy in ``phantoms/``);
 * ``bench``    - ``python -m volume_lab.bench``: runs the real pipeline on the scenes
                  and scores every formula against the truth.
 
-Run everything from ``PoC-woundscan/Backend``. See README.md and
+Start Python in ``PoC-woundscan/Backend`` (python -m, python -c, a notebook, or a script
+saved there), or put that folder on PYTHONPATH; a script saved anywhere else needs
+PYTHONPATH even when run from Backend. Importing this package also puts ``woundlib`` on
+sys.path. See README.md and
 ``PoC-woundscan/Docs/LIDAR_VOLUME_GUIDE.md``.
 """
 

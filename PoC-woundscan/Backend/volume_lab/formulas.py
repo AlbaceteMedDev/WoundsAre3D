@@ -39,7 +39,7 @@ import time
 
 import numpy as np
 
-from woundlib import geometry
+from woundlib import geometry, imaging
 
 REGISTRY = {}
 PLANE_INLIER_MM = 1.5        # geometry.fit_plane's RANSAC inlier threshold
@@ -128,8 +128,10 @@ def column_sum(scan, pixels="all"):
     ``A_i`` the area of its footprint on the plane (mm^2, geometry.pixel_areas_on_plane).
     It treats each pixel as a prism standing on the plane. Because the viewing rays
     diverge, the true pyramid widens with depth, so this underestimates by about
-    ``r / z`` (about 1 % for a 4 mm recess seen from 200 mm). Exact for an orthographic
-    camera; the frustum formula removes the bias.
+    ``r / |d|`` per pixel, ``|d|`` being the camera's distance from the plane (2 % for a
+    pixel recessed 4 mm at 200 mm; 1.3 % for the 4 mm-deep round preset, whose
+    recess-weighted mean recess is 2/3 of its depth). Exact for an orthographic camera;
+    the frustum formula removes the bias.
 
     ``pixels="all"`` uses every wound pixel, including depth the pipeline in-painted;
     ``pixels="valid"`` drops in-painted pixels (and their volume).
@@ -356,10 +358,10 @@ def half_ellipsoid(scan):
 
 # ============================================================================ uncertainty
 
-def _block_ids(scan, sel):
-    """Id of the LiDAR pixel each selected analysis pixel came from (for a block bootstrap)."""
+def _block_ids(scan, sel, block_lidar_px=1):
+    """Id of the block of ``block_lidar_px`` x ``block_lidar_px`` LiDAR pixels each selected pixel lies in."""
     ys, xs = np.nonzero(sel)
-    b = max(1.0, scan.lidar_block_px)
+    b = max(1.0, scan.lidar_block_px) * block_lidar_px
     gx = ((xs + scan.crop_origin[0]) // b).astype(np.int64)
     gy = ((ys + scan.crop_origin[1]) // b).astype(np.int64)
     _, inv = np.unique(gy * 100000 + gx, return_inverse=True)
@@ -375,17 +377,23 @@ def _bilinear_rows_cols(n_out_full, n_in, start, stop):
     return i0, i1, s - i0
 
 
-def lidar_noise_field(scan, sigma_mm, rng):
-    """Depth noise (mm) on the analysis grid, white at LiDAR resolution then upsampled.
+def lidar_noise_field(scan, sigma_mm, rng, median=True):
+    """Depth noise (mm) on the analysis grid, as steps.preprocess turns raw LiDAR noise into it.
 
-    The noise is drawn on the LiDAR grid (one value per LiDAR pixel, standard deviation
-    ``sigma_mm``) and bilinearly resampled the way steps.preprocess resamples depth, so
-    it is spatially correlated over about one LiDAR pixel on the skin.
+    White noise is drawn on the LiDAR grid (one value per LiDAR sample, standard deviation
+    ``sigma_mm``), passed through the pipeline's 3x3 median (imaging.median3) and bilinearly
+    resampled the way steps.preprocess resamples depth. The median correlates neighbouring
+    LiDAR pixels over a 3x3 window; at the same ``sigma_mm``, ``median=False`` gives about
+    10 % less volume spread (P4: 19.1 against 21.3 mm^3 at 0.4 mm). with_uncertainty always
+    draws ``median=True`` noise, and its ``noise_mm='auto'`` divides the ring residual by this
+    chain's own variance factor (_noise_variance_factor).
     """
     W, H = scan.full_size
     b = max(1.0, scan.lidar_block_px)
     wd, hd = max(2, int(round(W / b))), max(2, int(round(H / b)))
     g = rng.standard_normal((hd, wd)) * sigma_mm
+    if median:
+        g = imaging.median3(g.astype(np.float32), np.ones((hd, wd), dtype=bool)).astype(np.float64)
     x0, y0 = scan.crop_origin
     xi0, xi1, fx = _bilinear_rows_cols(W, wd, x0, x0 + scan.w)
     yi0, yi1, fy = _bilinear_rows_cols(H, hd, y0, y0 + scan.h)
@@ -396,7 +404,7 @@ def lidar_noise_field(scan, sigma_mm, rng):
 
 
 def _noise_variance_factor(scan, rng, reps=4):
-    """Variance of upsampled unit LiDAR noise on the analysis grid (bilinear averaging < 1)."""
+    """Variance on the analysis grid of unit raw LiDAR noise after the 3x3 median and upsampling."""
     return float(np.mean([lidar_noise_field(scan, 1.0, rng).var() for _ in range(reps)]))
 
 
@@ -412,7 +420,7 @@ def _weighted_plane(P, w):
 
 
 def with_uncertainty(formula, scan, n=200, sigma_k=0.01, lid=True, noise_mm="auto", seed=0,
-                     breakdown=False, crop_pad_px=40):
+                     breakdown=False, crop_pad_px=40, block_lidar_px=6):
     """Monte Carlo propagation of the main error sources into a formula's volume.
 
     Each of ``n`` samples perturbs the scan and re-evaluates ``formula``:
@@ -421,14 +429,27 @@ def with_uncertainty(formula, scan, n=200, sigma_k=0.01, lid=True, noise_mm="aut
       ``k`` (volume ~ k^3). ``sigma_k=0.01`` is a placeholder: measure your device's
       scale error on the phantom plates (tests/fiducial_scale_check.py) and pass it here.
     * **Lid**: the plane is refitted (least squares on the RANSAC inlier band, as
-      geometry.fit_plane refines) to a block-bootstrap resample of the ring's valid
-      points, one block per LiDAR pixel because neighbouring analysis pixels share a
-      LiDAR sample. ``scan.ring_weight`` carries the resample, so lid-fitting formulas
-      (curved_lid, or yours via ``fit_lid``) refit to it as well.
-    * **Depth noise** on the wound only: white at LiDAR resolution, upsampled like the
-      pipeline (``lidar_noise_field``). ``noise_mm="auto"`` sets its LiDAR-pixel standard
-      deviation from the ring's residual about a robust quadratic lid, corrected for the
-      variance the upsampling removes. Pass a number (mm) to override, or 0 to switch off.
+      geometry.fit_plane refines) to a block bootstrap of the ring's valid points: every
+      block of ``block_lidar_px`` x ``block_lidar_px`` LiDAR pixels gets a Poisson(1)
+      weight, because the 3x3 median and the bilinear upsampling correlate the depth over
+      several LiDAR pixels (one-pixel blocks halve the spread). The weights cover every
+      valid pixel, and ``scan.ring_weight`` carries them, so lid-fitting formulas
+      (curved_lid, or yours via ``fit_lid``) refit to the same resample whatever ring
+      they use.
+    * **Depth noise** on the wound only: raw LiDAR noise through the pipeline's own 3x3
+      median and bilinear upsampling (``lidar_noise_field``). ``noise_mm="auto"`` sets the
+      raw per-sample standard deviation from the ring's residual about a robust quadratic
+      lid, divided by the standard deviation that this chain leaves of unit noise. Pass a
+      number (mm, raw per sample) to override, or 0 to switch off.
+
+    The scan is first cropped to the wound and the pipeline's 20 mm ring plus ``crop_pad_px``
+    analysis pixels (40 px is about 11 mm at 200 mm), so ``crop_pad_px`` must cover any
+    wider ring a formula fits. A formula that fits its own lid without reading
+    ``scan.ring_weight`` sees no lid resampling beyond the refitted plane.
+
+    The interval covers these random sources only, not a formula's systematic error (a
+    plane lid on curved skin, the pipeline's 3x3 median on a curved floor, a small mask):
+    report the formula's bench bias with it (LIDAR_VOLUME_GUIDE.md, section 6.9).
 
     Nothing is clipped at zero (the engine's geometry/uncertainty.py clips samples, which
     biases the mean upwards). Returns a dict with the nominal value, mean, sd, median and
@@ -449,8 +470,12 @@ def with_uncertainty(formula, scan, n=200, sigma_k=0.01, lid=True, noise_mm="aut
     inl = np.abs(hgt) < PLANE_INLIER_MM
     if inl.sum() < 10:
         inl = np.ones_like(inl)
-    blocks = _block_ids(base, ring)
-    n_blocks = int(blocks.max()) + 1 if blocks.size else 0
+    support = base.valid                                 # bootstrap weights on every valid pixel, so a
+    blocks_all = _block_ids(base, support, block_lidar_px)   # formula's own (wider) ring is resampled too
+    n_blocks = int(blocks_all.max()) + 1 if blocks_all.size else 0
+    blocks = np.full(base.depth_m.shape, -1, dtype=np.int64)
+    blocks[support] = blocks_all
+    blocks = blocks[ring]
 
     if noise_mm == "auto":
         try:
@@ -469,13 +494,13 @@ def with_uncertainty(formula, scan, n=200, sigma_k=0.01, lid=True, noise_mm="aut
         k = 1.0 + sigma_k * rng.standard_normal() if use_k else 1.0
         nn, dd, rw = base.plane_n, base.plane_d_fit, base.ring_weight
         if use_lid and n_blocks > 1:
-            counts = np.bincount(rng.integers(0, n_blocks, n_blocks), minlength=n_blocks).astype(np.float64)
+            counts = rng.poisson(1.0, n_blocks).astype(np.float64)
             wpx = counts[blocks]
             sel = inl & (wpx > 0)
             if sel.sum() >= 3:
                 nn, dd = _weighted_plane(P[sel], wpx[sel])     # a refit plane; the lid offset is added back below
             rw = np.zeros(base.depth_m.shape)
-            rw[ring] = wpx
+            rw[support] = counts[blocks_all]
         depth = base.depth_m
         if use_noise and sigma_noise > 0:
             eps = lidar_noise_field(base, sigma_noise, rng)
@@ -496,7 +521,8 @@ def with_uncertainty(formula, scan, n=200, sigma_k=0.01, lid=True, noise_mm="aut
         "median_mm3": float(np.median(out)),
         "ci95_mm3": [float(np.percentile(out, 2.5)), float(np.percentile(out, 97.5))], "n": int(n),
         "settings": {"sigma_k": sigma_k, "lid_bootstrap": bool(lid), "noise_mm_lidar_px": round(sigma_noise, 4),
-                     "ring_points": int(P.shape[0]), "ring_blocks": n_blocks, "seed": seed},
+                     "ring_points": int(P.shape[0]), "bootstrap_blocks": n_blocks, "block_lidar_px": block_lidar_px,
+                     "seed": seed},
     }
     if breakdown:
         bd = {"scale": float(nominal * np.std(ks ** 3, ddof=1))}
