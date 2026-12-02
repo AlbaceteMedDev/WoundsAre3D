@@ -150,7 +150,9 @@ def segment(event):
                 # Second pass: prompt SAM on the located region, negatives on the plate/skin.
                 prompt = loc["prompt"]
                 cands2 = segmentation.sam_predict(jpeg, prompt, loc["negatives"])
-                chosen = segmentation.choose_by_blob(cands + cands2, blob, container)
+                lum = np.asarray(img.resize((w, h), resample=2) if img.size != (w, h) else img,
+                                 dtype=np.float32).mean(axis=2)
+                chosen = segmentation.choose_by_blob(cands + cands2, blob, container, lum)
                 if chosen is not None:
                     wound = segmentation.clean_mask(chosen[0], prompt)
                     score, method = chosen[1], "sam_vit_b_located"
