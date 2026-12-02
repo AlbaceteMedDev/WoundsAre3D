@@ -114,6 +114,21 @@ MIN_BLOB_COVER, MAX_GROWTH = 0.70, 6.0   # or: mask holds >= 70 % of the seed, <
 # cavity), so the best-IoU mask is then partial too. Prefer a mask that holds
 # (nearly) all of the seed, is not much larger and that SAM scores at least as high.
 PARTIAL_COVER, FULL_COVER, FULL_MAX_GROWTH = 0.90, 0.95, 3.0
+# The seed can also miss a differently coloured part of the wound (yellow slough
+# beside red granulation), so the best-IoU mask stops at the colour change although
+# it holds the whole seed. A mask that contains it, is larger and that SAM scores
+# clearly higher is then the whole wound.
+SCORE_MARGIN, SCORE_MIN_GROWTH = 0.05, 1.10
+# A coloured rim around the wound bed (peri-wound erythema/maceration) is not wound.
+# When SAM also offers the bed alone - a mask inside the chosen one, surrounded by a
+# lighter ring all the way round - report the bed.
+# Off until the client confirms the definition: on the phantoms a red rim
+# (erythema, W2) is excluded from truth but a pink rim (epithelium, W8) is included,
+# and luminance alone cannot tell them apart.
+RIM_RULE_ENABLED = False
+RIM_LUM_RATIO = 0.88           # bed mean luminance / rim mean luminance must be below
+RIM_INNER_FRACTION = (0.15, 0.90)
+RIM_SECTORS, RIM_MIN_SECTORS = 16, 14
 RELIEF_NOISE_MM = 0.0          # LiDAR relief below this is ignored
 RELIEF_FLOOR_MM = 0.8          # relief normaliser floor, so flat surfaces add no saliency
 RELIEF_WEIGHT = 1.0
@@ -301,12 +316,67 @@ def negative_points(container, blob, n_max=4):
     return pts[:n_max]
 
 
-def choose_by_blob(candidates, blob, container):
+def _contains(outer, inner, frac=0.95):
+    return (outer & inner).sum() >= frac * max(1, inner.sum())
+
+
+def _surrounding_rim(outer, inner):
+    """True when outer minus inner is a ring around inner (not a lobe on one side)."""
+    rim = outer & ~imaging.dilate(inner, 1)
+    if rim.sum() == 0:
+        return False
+    cy, cx = np.mean(np.nonzero(inner), axis=1)
+    ys, xs = np.nonzero(rim)
+    sector = ((np.arctan2(ys - cy, xs - cx) + np.pi) / (2 * np.pi) * RIM_SECTORS).astype(int) % RIM_SECTORS
+    counts = np.bincount(sector, minlength=RIM_SECTORS)
+    return int((counts >= 0.3 * counts.mean()).sum()) >= RIM_MIN_SECTORS
+
+
+def _bed_inside_rim(pick, masks, lum):
+    """A higher-or-equal scored mask inside `pick` that is darker than a ring around it."""
+    m0, s0, _ = pick
+    a0, out = m0.sum(), None
+    lo, hi = RIM_INNER_FRACTION
+    for m, s, iou in masks:
+        a = m.sum()
+        if s < s0 or not (lo * a0 <= a <= hi * a0) or not _contains(m0, m):
+            continue
+        rim = m0 & ~imaging.dilate(m, 2)
+        if rim.sum() < 20 or not _surrounding_rim(m0, m):
+            continue
+        if lum[m].mean() / max(1.0, lum[rim].mean()) < RIM_LUM_RATIO and (out is None or s > out[1]):
+            out = (m, s, iou)
+    return out
+
+
+def choose_by_blob(candidates, blob, container, lum=None):
     """SAM mask with the best overlap with the located region, rejecting masks
-    that are (most of) the container itself. Returns (mask, score, iou) or None."""
+    that are (most of) the container itself. Returns (mask, score, iou) or None.
+    `lum` (luminance on the blob's grid) enables the rim rule."""
+    res = _choose_by_blob(candidates, blob, container)
+    if res is None:
+        return None
+    pick, plausible = res
+    ok = [x for x in plausible if x[0] is not pick[0]]
+    # Grow to a clearly higher-scored mask that contains the pick (slough beside the seed).
+    a0 = pick[0].sum()
+    bigger = [x for x in ok if x[1] >= pick[1] + SCORE_MARGIN and x[0].sum() >= SCORE_MIN_GROWTH * a0
+              and x[3] >= FULL_COVER and x[0].sum() <= FULL_MAX_GROWTH * x[4] and _contains(x[0], pick[0])]
+    if bigger:
+        pick = max(bigger, key=lambda x: x[1])[:3]
+    if RIM_RULE_ENABLED and lum is not None:
+        bed =_bed_inside_rim(pick, [x[:3] for x in ok], lum)
+        if bed is not None:
+            pick = bed
+    return pick
+
+
+def _choose_by_blob(candidates, blob, container):
+    """Returns ((mask, score, iou), plausible) where plausible lists every mask that
+    passed the plate checks as (mask, score, iou, cover, seed_area); or None."""
     best, best_key = None, None
     grown, grown_key = None, None
-    fuller = []                                               # (mask, score, iou, cover, area)
+    fuller, plausible = [], []
     csum, bsum = container.sum(), max(1, int(blob.sum()))
     for m, score in candidates:
         if m.shape != blob.shape:
@@ -320,6 +390,7 @@ def choose_by_blob(candidates, blob, container):
         iou = float(inter / max(1, (m | blob).sum()))
         key = iou + 0.05 * score
         cover = inter / bsum
+        plausible.append((m, score, iou, cover, bsum))
         if best_key is None or key > best_key:
             best, best_key, best_cover = (m, score, iou), key, cover
         # The locator region is a seed, often only the wound's centre (the centre prior
@@ -334,9 +405,9 @@ def choose_by_blob(candidates, blob, container):
         if best_cover < PARTIAL_COVER:
             alt = [f for f in fuller if f[1] >= best[1]]
             if alt:
-                return max(alt, key=lambda f: f[1])
-        return best
-    return grown
+                return max(alt, key=lambda f: f[1]), plausible
+        return best, plausible
+    return (grown, plausible) if grown is not None else None
 
 
 def clean_mask(m, point_xy):
