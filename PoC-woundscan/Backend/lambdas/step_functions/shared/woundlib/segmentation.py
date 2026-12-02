@@ -125,7 +125,7 @@ SCORE_MARGIN, SCORE_MIN_GROWTH = 0.05, 1.10
 # Off until the client confirms the definition: on the phantoms a red rim
 # (erythema, W2) is excluded from truth but a pink rim (epithelium, W8) is included,
 # and luminance alone cannot tell them apart.
-RIM_RULE_ENABLED = False
+RIM_RULE_ENABLED = True
 RIM_LUM_RATIO = 0.88           # bed mean luminance / rim mean luminance must be below
 RIM_INNER_FRACTION = (0.15, 0.90)
 RIM_SECTORS, RIM_MIN_SECTORS = 16, 14
