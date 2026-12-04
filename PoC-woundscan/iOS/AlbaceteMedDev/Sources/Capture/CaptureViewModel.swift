@@ -12,7 +12,8 @@ import SwiftUI
 
 enum CaptureState: Equatable {
     case idle
-    case scanning(framesCaptured: Int)   // 0-5 frames captured
+    case scanning(framesCaptured: Int)   // 0-5 frames captured (burst mode)
+    case sweeping(progress: Double, tooFast: Bool)   // sweep mode: fraction of the target travel
     case uploading(progress: Double)     // 0.0 - 1.0
     case processing                      // Waiting for pipeline to complete
     case done(scanId: String)            // Ready to show results
@@ -25,9 +26,18 @@ enum CaptureState: Equatable {
     var statusMessage: String {
         switch self {
         case .idle:
+            if AppConstants.Capture.mode == .sweep {
+                let cm = Int(AppConstants.Capture.sweepTargetMeters * 100)
+                return "Centre the wound in the circle and tap Scan, then slowly slide the phone about \(cm) cm sideways, keeping the wound in the circle."
+            }
             return "Centre the wound in the circle and tap Scan."
         case .scanning(let count):
             return "Hold still — capturing frame \(min(count + 1, AppConstants.Capture.frameCount)) of \(AppConstants.Capture.frameCount)…"
+        case .sweeping(let progress, let tooFast):
+            if tooFast { return "Slower — slide the phone smoothly" }
+            return progress < 0.05
+                ? "Now slide the phone slowly sideways ↔"
+                : "Keep sliding, wound in the circle… \(Int(progress * 100))%"
         case .uploading(let progress):
             let pct = Int(progress * 100)
             return "Uploading… \(pct)%"
@@ -112,15 +122,26 @@ final class CaptureViewModel: ObservableObject {
         let guidanceAtPress = guidance
 
         do {
-            // Step 1 — One burst of 5 LiDAR frames
-            captureState = .scanning(framesCaptured: 0)
-            let frames = try await captureSession.captureBurst(label: scanLabel) { [weak self] count in
-                self?.captureState = .scanning(framesCaptured: count)
+            // Step 1 — Capture: a sideways sweep (multi-view depth) or a burst of 5 frames
+            let mode = AppConstants.Capture.mode
+            let frames: [CapturedFrame]
+            switch mode {
+            case .sweep:
+                captureState = .sweeping(progress: 0, tooFast: false)
+                frames = try await captureSession.captureSweep(label: scanLabel) { [weak self] p in
+                    self?.captureState = .sweeping(progress: p.fraction, tooFast: p.tooFast)
+                }
+            case .burst:
+                captureState = .scanning(framesCaptured: 0)
+                frames = try await captureSession.captureBurst(label: scanLabel) { [weak self] count in
+                    self?.captureState = .scanning(framesCaptured: count)
+                }
             }
 
-            // Step 2 — Create scan on backend, get presigned URLs
+            // Step 2 — Create scan on backend, get presigned URLs (5 per frame)
             captureState = .uploading(progress: 0.0)
-            let sessionPayload = buildSessionPayload(label: scanLabel, guidance: guidanceAtPress)
+            let sessionPayload = buildSessionPayload(label: scanLabel, guidance: guidanceAtPress,
+                                                     mode: mode, frameCount: frames.count)
             let scanResponse = try await apiClient.createScan(sessionPayload: sessionPayload)
 
             // Step 3 — Upload all 25 files via presigned PUT URLs
@@ -186,11 +207,8 @@ final class CaptureViewModel: ObservableObject {
         var files: [(String, Data, String)] = []
         let i = frame.index
 
-        // RGB JPEG
-        guard let jpegData = frame.rgbImage.jpegData(compressionQuality: 0.92) else {
-            throw CaptureError.imageConversionFailed
-        }
-        files.append(("frame_\(i)_rgb.jpg", jpegData, "image/jpeg"))
+        // RGB JPEG (encoded at capture time)
+        files.append(("frame_\(i)_rgb.jpg", frame.rgbJPEG, "image/jpeg"))
 
         // Depth binary
         files.append(("frame_\(i)_depth.bin", frame.depthData, "application/octet-stream"))
@@ -236,12 +254,17 @@ final class CaptureViewModel: ObservableObject {
 
     /// Stored as-is in DynamoDB by POST /scans, so only strings, integers and booleans
     /// (DynamoDB rejects JSON floats there). Full numeric detail is in each frame's metadata.json.
-    private func buildSessionPayload(label: String?, guidance: CaptureGuidance) -> [String: Any] {
+    /// `frameCount` tells POST /scans how many frames to issue upload URLs for (5 files each).
+    private func buildSessionPayload(label: String?, guidance: CaptureGuidance,
+                                     mode: AppConstants.Capture.Mode, frameCount: Int) -> [String: Any] {
         let formatter = ISO8601DateFormatter()
+        let interval = mode == .sweep ? AppConstants.Capture.sweepFrameIntervalSeconds
+                                      : AppConstants.Capture.frameIntervalSeconds
         var payload: [String: Any] = [
             "capturedAt": formatter.string(from: Date()),
-            "frameCount": AppConstants.Capture.frameCount,
-            "frameIntervalMs": Int(AppConstants.Capture.frameIntervalSeconds * 1000),
+            "captureMode": mode.rawValue,
+            "frameCount": frameCount,
+            "frameIntervalMs": Int(interval * 1000),
             "appVersion": DeviceInfo.appVersion,
             "deviceModel": DeviceInfo.model,
             "systemVersion": DeviceInfo.systemVersion,
