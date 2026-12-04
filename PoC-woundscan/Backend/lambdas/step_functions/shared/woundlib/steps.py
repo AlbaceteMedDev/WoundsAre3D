@@ -289,7 +289,10 @@ def compute(event):
         pass
     doc = dict(m)
     doc["units"] = {"length_mm": "mm", "width_mm": "mm", "bed_area_cm2": "cm2", "depth_mm": "mm",
-                    "peri_wound_area_cm2": "cm2"}
+                    "peri_wound_area_cm2": "cm2", "volume_ml": "ml"}
+    conf, reasons = geometry.volume_confidence(m, quality)
+    doc["volume_estimate"] = {"isEstimate": True, "confidence": conf, "reasons": reasons,
+                              "method": "column sum below the peri-wound reference plane (LiDAR only)"}
     doc["meta"] = {"scanId": scan_id, "segmentation": seg.get("method"), "samScore": seg.get("samScore"),
                    "periWoundRingMm": geometry.PERI_WOUND_RING_MM, "quality": quality,
                    "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}

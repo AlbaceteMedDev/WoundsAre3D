@@ -9,7 +9,8 @@ cavity (semi-axes a, b) whose floor is a paraboloid of depth `depth_mm`.
 Ground truth (exact for this geometry):
     length = 2a, width = 2b, bed area = pi*a*b,
     depth  = depth_mm,
-    peri-wound area = perimeter*20 + pi*20^2   (outer offset of a convex curve).
+    peri-wound area = perimeter*20 + pi*20^2   (outer offset of a convex curve),
+    volume = pi*a*b*depth / 2                  (paraboloid cavity).
 
 Usage:
     python synthetic.py OUT_DIR [--length 42.3 --width 28.7 --depth 6.2 --tilt 8]
@@ -40,7 +41,8 @@ def ground_truth(length, width, depth):
     bed = math.pi * a * b
     peri = ellipse_perimeter(a, b) * 20 + math.pi * 400
     return {"length_mm": length, "width_mm": width, "bed_area_cm2": bed / 100,
-            "depth_mm": depth, "peri_wound_area_cm2": peri / 100}
+            "depth_mm": depth, "peri_wound_area_cm2": peri / 100,
+            "volume_ml": bed * depth / 2 / 1000}         # paraboloid: half the cylinder
 
 
 def _surface(w, h, fx, fy, cx, cy, distance, tilt_deg, a, b, depth, rot_deg):

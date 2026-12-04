@@ -157,6 +157,26 @@ def feret(points2d):
     return L, p, q, direction
 
 
+# Volume confidence. On the Rev C volume phantoms (2026-12-01/02, 20 scans) LiDAR-only
+# volume was within -30%..+10% of truth whenever the measured depth was >= 7 mm, and
+# 20-87% LOW below that (ARKit depth smooths shallow/narrow cavities). Volume is
+# always an estimate; "low" means it is most likely an underestimate.
+VOLUME_MIN_DEPTH_MM = 7.0
+VOLUME_MIN_VALID_FRACTION = 0.8
+
+
+def volume_confidence(measurements, quality):
+    """-> (confidence 'medium'|'low', list of reasons)."""
+    reasons = []
+    if measurements["depth_mm"] < VOLUME_MIN_DEPTH_MM:
+        reasons.append(f"depth below {VOLUME_MIN_DEPTH_MM:g} mm: LiDAR underestimates shallow cavities")
+    if quality.get("wound_valid_fraction", 1.0) < VOLUME_MIN_VALID_FRACTION:
+        reasons.append("less than 80% of the wound has depth samples")
+    if quality.get("plane_source") != "peri_wound_ring":
+        reasons.append("reference plane fitted to a wider area (ring mostly unusable)")
+    return ("low" if reasons else "medium"), reasons
+
+
 def measure(points, valid, wound, ring, K, depth_percentile=99.0):
     """Compute the SOW measurements. Returns (measurements dict, geometry dict)."""
     h, w = wound.shape
@@ -199,6 +219,12 @@ def measure(points, valid, wound, ring, K, depth_percentile=99.0):
     areas = pixel_areas_on_plane(K, w, h, n, d)
     bed_area_mm2 = float(areas[wound].sum())
     peri_area_mm2 = float(areas[ring].sum())
+    # Volume below the reference plane: recess x plane footprint per pixel (raised
+    # parts count as zero). Pixels without depth get the area-weighted mean recess.
+    a_valid = areas[wound_valid]
+    rec_valid = np.clip(-height[wound_valid], 0.0, None)
+    mean_rec_weighted = float((rec_valid * a_valid).sum() / max(float(a_valid.sum()), 1e-9))
+    volume_mm3 = mean_rec_weighted * bed_area_mm2
 
     # Expected ring area if it were not clipped by the frame/invalid depth
     # (offset-curve area of a convex outline: P*r + pi*r^2).
@@ -228,6 +254,7 @@ def measure(points, valid, wound, ring, K, depth_percentile=99.0):
         "bed_area_cm2": round(bed_area_mm2 / 100.0, 2),
         "depth_mm": round(depth_mm, 1),
         "peri_wound_area_cm2": round(peri_area_mm2 / 100.0, 2),
+        "volume_ml": round(volume_mm3 / 1000.0, 2),
     }
     geometry = {
         "plane_n": n, "plane_d": np.float64(d),
