@@ -33,7 +33,8 @@ DEFINITIONS = (
     "Definitions: length and width are measured on the 3D point cloud along the longest axis and "
     "perpendicular to it; bed area is the area inside the actual wound boundary; depth is the distance "
     "from a reference plane fitted to the surrounding skin down to the deepest point; peri-wound area "
-    "is a 20 mm ring of skin around the boundary."
+    "is a 20 mm ring of skin around the boundary; volume is an estimate of the space between that reference "
+    "plane and the wound surface; call it an estimate."
 )
 
 BANNED = re.compile(
@@ -50,6 +51,7 @@ FIELDS = [
     ("bed_area_cm2", "Wound bed area", "cm²"),
     ("depth_mm", "Depth", "mm"),
     ("peri_wound_area_cm2", "Peri-wound area (20 mm ring)", "cm²"),
+    ("volume_ml", "Estimated volume", "ml"),
 ]
 
 _br = None
@@ -133,7 +135,8 @@ def template(m):
         f"The wound bed area inside the traced boundary is {fmt(m['bed_area_cm2'])} cm². "
         f"The depth, measured from a reference plane fitted to the surrounding skin to the deepest point, "
         f"is {fmt(m['depth_mm'])} mm. The peri-wound area, a 20 mm ring of skin around the boundary, "
-        f"is {fmt(m['peri_wound_area_cm2'])} cm²."
+        f"is {fmt(m['peri_wound_area_cm2'])} cm². The estimated volume between the reference plane and "
+        f"the wound surface is {fmt(m['volume_ml'])} ml."
     )
 
 

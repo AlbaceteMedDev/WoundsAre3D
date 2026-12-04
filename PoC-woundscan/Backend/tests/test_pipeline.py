@@ -30,11 +30,26 @@ def test_synthetic_measurements_match_ground_truth(tmp_path, preset):
     assert abs(m["depth_mm"] - gt["depth_mm"]) <= 0.5
     assert abs(m["bed_area_cm2"] - gt["bed_area_cm2"]) / gt["bed_area_cm2"] <= 0.05
     assert abs(m["peri_wound_area_cm2"] - gt["peri_wound_area_cm2"]) / gt["peri_wound_area_cm2"] <= 0.05
+    assert abs(m["volume_ml"] - gt["volume_ml"]) / gt["volume_ml"] <= 0.08
     out = tmp_path / "out" / "assets" / "processed" / "local-scan"
     for f in ("measurements.json", "diagram_top.svg", "diagram_cross.png", "narration.txt"):
         assert (out / f).stat().st_size > 0, f
+    ve = json.loads((out / "measurements.json").read_text())["volume_estimate"]
+    assert ve["isEstimate"] is True
+    assert ve["confidence"] == ("medium" if m["depth_mm"] >= 7.0 else "low")
     pre = json.loads((tmp_path / "out" / "state" / "work" / "local-scan" / "preprocess.json").read_text())
     assert pre["bestFrame"] == 4          # synthetic bundles make frame 4 the sharp one
+
+
+def test_volume_confidence():
+    from woundlib import geometry
+    good_q = {"wound_valid_fraction": 0.95, "plane_source": "peri_wound_ring"}
+    assert geometry.volume_confidence({"depth_mm": 12.0}, good_q) == ("medium", [])
+    conf, why = geometry.volume_confidence({"depth_mm": 3.0}, good_q)
+    assert conf == "low" and len(why) == 1
+    conf, why = geometry.volume_confidence({"depth_mm": 12.0}, {"wound_valid_fraction": 0.5,
+                                                               "plane_source": "wide_annulus"})
+    assert conf == "low" and len(why) == 2
 
 
 def test_depth_grid_inference():
@@ -57,7 +72,8 @@ def test_labelling_and_holes():
 
 
 def test_narration_checks():
-    m = {"length_mm": 42.3, "width_mm": 28.7, "bed_area_cm2": 9.84, "depth_mm": 6.2, "peri_wound_area_cm2": 31.42}
+    m = {"length_mm": 42.3, "width_mm": 28.7, "bed_area_cm2": 9.84, "depth_mm": 6.2, "peri_wound_area_cm2": 31.42,
+         "volume_ml": 2.95}
     assert narration.check(narration.template(m), m) == []
     bad = narration.template(m) + " This should heal well."
     assert any("clinical term" in p for p in narration.check(bad, m))
