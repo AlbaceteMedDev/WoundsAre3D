@@ -1,0 +1,200 @@
+[
+ {
+  "id": "W1",
+  "name": "venous_leg_ulcer",
+  "wound": "Venous Leg Ulcer",
+  "block_mm": [
+   80.0,
+   80.0,
+   14.0
+  ],
+  "skin_plane_z_mm": 14.0,
+  "volume_mm3": 1054.2506071736188,
+  "area_mm2": 950.275778305137,
+  "perimeter_mm": 121.68240170411735,
+  "length_mm": 46.629123597413376,
+  "width_mm": 30.773541130448756,
+  "longest_mm": 46.808891484126626,
+  "longest_angle_deg": 5.526768327120379,
+  "width_across_longest_mm": 29.52087549662464,
+  "max_depth_mm": 2.415128707885742,
+  "bed_surface_area_mm2": 991.7679355903219
+ },
+ {
+  "id": "W2",
+  "name": "diabetic_foot_ulcer",
+  "wound": "Diabetic Foot Ulcer",
+  "block_mm": [
+   80.0,
+   80.0,
+   14.0
+  ],
+  "skin_plane_z_mm": 14.0,
+  "volume_mm3": 569.4995363817782,
+  "area_mm2": 175.6753091937384,
+  "perimeter_mm": 47.28314655749507,
+  "length_mm": 15.833893464424058,
+  "width_mm": 14.323887909087475,
+  "longest_mm": 16.05258962350453,
+  "longest_angle_deg": 13.0685676533829,
+  "width_across_longest_mm": 14.266787734733835,
+  "max_depth_mm": 4.66547966003418,
+  "bed_surface_area_mm2": 294.44567877390045
+ },
+ {
+  "id": "W3",
+  "name": "pressure_injury_stage3",
+  "wound": "Pressure Injury S3",
+  "block_mm": [
+   80.0,
+   80.0,
+   14.0
+  ],
+  "skin_plane_z_mm": 14.0,
+  "volume_mm3": 3164.0799927784647,
+  "area_mm2": 688.7100334418594,
+  "perimeter_mm": 95.81132995797458,
+  "length_mm": 32.479681442423896,
+  "width_mm": 27.899031479735584,
+  "longest_mm": 33.01326181623047,
+  "longest_angle_deg": -17.100406627531783,
+  "width_across_longest_mm": 27.925054793911162,
+  "max_depth_mm": 7.5603346824646,
+  "bed_surface_area_mm2": 972.8462549888591
+ },
+ {
+  "id": "W4",
+  "name": "pressure_injury_stage4",
+  "wound": "Pressure Injury S4",
+  "block_mm": [
+   80.0,
+   80.0,
+   22.0
+  ],
+  "skin_plane_z_mm": 22.0,
+  "volume_mm3": 6547.892834172096,
+  "total_volume_mm3": 7586.837397595349,
+  "undermining": {
+   "max_extent_mm": 10.0,
+   "max_at_clock": 12,
+   "from_clock": 10,
+   "to_clock": 2,
+   "extent_by_clock_mm": {
+    "1": 6.598,
+    "2": 0.0,
+    "3": 0.0,
+    "4": 0.0,
+    "5": 0.0,
+    "6": 0.0,
+    "7": 0.0,
+    "8": 0.0,
+    "9": 0.0,
+    "10": 0.0,
+    "11": 6.598,
+    "12": 10.0
+   },
+   "undermined_area_mm2": 230.43402255000194,
+   "hidden_volume_mm3": 1038.9445634232534,
+   "roof_mm": 2.0,
+   "pocket_height_by_clock_mm": {
+    "1": 5.0,
+    "11": 5.0,
+    "12": 5.0
+   },
+   "note": "extent from the margin outward along a line from the wound centre; the pocket is a slot 5.0 mm high under a 2.0 mm roof with a half-round end, so a probe with a ball tip up to 5.0 mm across reaches the full extent where the slot is that high"
+  },
+  "area_mm2": 568.2260819305009,
+  "perimeter_mm": 86.41378885294577,
+  "length_mm": 30.799867772726536,
+  "width_mm": 23.71841803509581,
+  "longest_mm": 30.80440580182937,
+  "longest_angle_deg": 1.1010779599973404,
+  "width_across_longest_mm": 23.763506502391717,
+  "max_depth_mm": 15.375240325927734,
+  "bed_surface_area_mm2": 1537.9998982843708
+ },
+ {
+  "id": "W5",
+  "name": "unstageable_eschar",
+  "wound": "Unstageable Eschar",
+  "block_mm": [
+   80.0,
+   80.0,
+   14.0
+  ],
+  "skin_plane_z_mm": 14.0,
+  "volume_mm3": 573.9411390658362,
+  "area_mm2": 628.1713639820728,
+  "perimeter_mm": 91.04249049386794,
+  "length_mm": 31.97885622353594,
+  "width_mm": 26.274198374933277,
+  "longest_mm": 32.27849085570015,
+  "longest_angle_deg": 22.917270115782145,
+  "width_across_longest_mm": 25.246573830974903,
+  "max_depth_mm": 1.9593429565429688,
+  "bed_surface_area_mm2": 667.935556118254
+ },
+ {
+  "id": "W6",
+  "name": "arterial_ulcer",
+  "wound": "Arterial Ulcer",
+  "block_mm": [
+   80.0,
+   80.0,
+   14.0
+  ],
+  "skin_plane_z_mm": 14.0,
+  "volume_mm3": 394.8847306016736,
+  "area_mm2": 132.19133446986234,
+  "perimeter_mm": 41.04313670944093,
+  "length_mm": 14.23435801540531,
+  "width_mm": 11.97333600257322,
+  "longest_mm": 14.240547274119505,
+  "longest_angle_deg": 2.76827228315274,
+  "width_across_longest_mm": 11.96900248076118,
+  "max_depth_mm": 4.19367790222168,
+  "bed_surface_area_mm2": 235.7049170404635
+ },
+ {
+  "id": "W7",
+  "name": "surgical_dehiscence",
+  "wound": "Surgical Dehiscence",
+  "block_mm": [
+   80.0,
+   80.0,
+   14.0
+  ],
+  "skin_plane_z_mm": 14.0,
+  "volume_mm3": 1879.343671573687,
+  "area_mm2": 414.9766734336803,
+  "perimeter_mm": 95.29469435303051,
+  "length_mm": 43.97937011979441,
+  "width_mm": 12.415008533484063,
+  "longest_mm": 43.980403669887124,
+  "longest_angle_deg": 0.4019731651337395,
+  "width_across_longest_mm": 12.46272281246446,
+  "max_depth_mm": 6.788109302520752,
+  "bed_surface_area_mm2": 744.69321561135
+ },
+ {
+  "id": "W8",
+  "name": "healing_wound",
+  "wound": "Healing Wound",
+  "block_mm": [
+   80.0,
+   80.0,
+   14.0
+  ],
+  "skin_plane_z_mm": 14.0,
+  "volume_mm3": 192.23186317103713,
+  "area_mm2": 408.09629973679216,
+  "perimeter_mm": 74.74857885327143,
+  "length_mm": 25.76355153443383,
+  "width_mm": 20.189797789286956,
+  "longest_mm": 26.38413010767309,
+  "longest_angle_deg": -14.04324918806627,
+  "width_across_longest_mm": 20.437941430853172,
+  "max_depth_mm": 1.385528564453125,
+  "bed_surface_area_mm2": 417.3168998581539
+ }
+]
