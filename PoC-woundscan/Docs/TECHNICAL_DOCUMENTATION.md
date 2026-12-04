@@ -1,6 +1,6 @@
 # Albacete MedDev Wound Scan PoC - Technical Documentation
 
-> **Last updated:** 2026-11-16 · **Environment:** `poc` · **AWS account:** `962524581373` · **Region:** `us-east-1`
+> **Last updated:** 2026-12-01 · **Environment:** `poc` · **AWS account:** `962524581373` · **Region:** `us-east-1`
 >
 > This document describes the solution **as implemented in this repository** (`PoC-woundscan/`): an iOS LiDAR capture app, a serverless AWS backend (CDK, Python 3.13) and a measurement pipeline that turns a 5-frame LiDAR burst into wound measurements, two diagrams and a plain-language summary.
 > Resource names, limits and thresholds below are taken from the source code and CDK configuration (`IaC/lib/config/poc.ts`). 
@@ -89,11 +89,12 @@ flowchart LR
 
 | Component | Technology | Purpose |
 |-----------|------------|---------|
-| App | SwiftUI, iOS 16.0+, portrait only, bundle id `com.nclouds.albacete-meddev` | Single-screen capture flow plus results screen |
+| App | SwiftUI, iOS 16.0+, portrait only, display name `WoundScan-PoC`, bundle id `com.albacete.woundscan` | Full-screen camera capture view; results are presented as a full-screen cover with a close button |
 | LiDAR capture | ARKit `ARWorldTrackingConfiguration` with `.sceneDepth` and `.smoothedSceneDepth` | Captures RGB, depth map, confidence map and intrinsics. Prefers the 1920-px-wide video format |
 | Device requirement | `UIRequiredDeviceCapabilities`: `arkit`, `lidar-depth-sensor` | LiDAR-equipped devices only (the app's own error text says iPhone 12 Pro or later) |
 | Networking | `ScanAPIClient` (`URLSession`, 120 s request / 300 s resource timeout) | Calls the three API routes and PUTs files to presigned URLs. ATS exception for `amazonaws.com` only |
-| Results | `ResultsView` | Shows length, width, bed area and depth cards, the SVG top view, the PNG cross-section, the narration and a "not a clinical assessment" disclaimer |
+| Results | `ResultsView` | Shows five measurement cards (length, width, bed area, depth, peri-wound area), the SVG top view (rendered in a `WKWebView` and scaled to fit), the PNG cross-section, the narration and a "not a clinical assessment" disclaimer. On failure it shows the error and a "Go Back" button |
+| Polling | `AppConstants.Polling` | Polls `/status` every 3 s, up to 60 attempts (3 minutes, sized to cover the SageMaker cold start) |
 
 Each scan captures **5 frames x 5 files = 25 files** (see [Data Model](#data-model) for formats). RGB frames are JPEG (quality 0.92); depth is the raw ARKit float32 buffer; confidence is the raw uint8 buffer.
 
@@ -112,7 +113,7 @@ Base URL: `https://7vo1pzlg1f.execute-api.us-east-1.amazonaws.com`. The URL is n
 | Method | Path | Lambda | Purpose |
 |--------|------|--------|---------|
 | POST | `/scans` | `ApiHandlerLambda` | Create a scan record and return 25 presigned upload URLs |
-| GET | `/scans/{scanId}/status` | `ApiHandlerLambda` | Return the scan status |
+| GET | `/scans/{scanId}/status` | `ApiHandlerLambda` | Return the scan status (with the failure reason and failed step when `FAILED`) |
 | GET | `/scans/{scanId}/results` | `ApiHandlerLambda` | Return measurements, diagram URLs and narration (status `COMPLETE` only) |
 
 Full request/response contracts are in the [API Reference](#api-reference).
@@ -126,7 +127,7 @@ All functions use Python 3.13 on x86_64, `index.handler` as entry point, and a d
 | ApiHandlerLambda (`apihandlerlambda-poc`) | 30 s | 256 MB | API Gateway | Creates scans, presigned URLs, status and results |
 | UploadCoordinatorLambda (`uploadcoordinatorlambda-poc`) | 30 s | 256 MB | SQS (batch size 10) | Counts uploaded frame files; starts the workflow when all 25 are present |
 | PreProcessLambda (`preprocesslambda-poc`) | 120 s | 2048 MB | Step Functions | Sharpness scoring, best-frame selection, depth cleanup and registration |
-| SegmentLambda (`segmentlambda-poc`) | 180 s | 2048 MB | Step Functions | SAM segmentation via SageMaker, depth fallback, peri-wound ring |
+| SegmentLambda (`segmentlambda-poc`) | 180 s | 2048 MB | Step Functions | Wound locator, two-pass SAM segmentation via SageMaker, quality gates, depth fallback, peri-wound ring |
 | ComputeLambda (`computelambda-poc`) | 120 s | 2048 MB | Step Functions | Reference-plane fit and measurements |
 | GenerateDiagramsLambda (`generatediagramslambda-poc`) | 60 s | 1024 MB | Step Functions | Top-view SVG and cross-section PNG |
 | NarrateLambda (`narratelambda-poc`) | 180 s | 512 MB | Step Functions | Bedrock narration with local checks and guardrail |
@@ -174,7 +175,7 @@ Both buckets and the log groups use `RemovalPolicy.DESTROY`; the buckets also se
 
 | Component | Model / Service | Purpose |
 |-----------|-----------------|---------|
-| Wound segmentation | SAM ViT-B (`facebook/sam-vit-base`, Apache-2.0) on a **SageMaker Serverless Inference** endpoint (CPU, 6144 MB, max concurrency 2) | Promptable segmentation from a single centre point |
+| Wound segmentation | SAM ViT-B (`facebook/sam-vit-base`, Apache-2.0) on a **SageMaker Serverless Inference** endpoint (CPU, 6144 MB, max concurrency 2) | Promptable segmentation: one positive point (image centre, or the located wound) plus optional negative points on the surrounding surface |
 | Endpoint container | `huggingface-pytorch-inference:2.6.0-transformers4.51.3-cpu-py312-ubuntu22.04` (ECR `763104351884`, us-east-1) | Custom handler `Backend/sagemaker/sam/code/inference.py` |
 | Narration | Bedrock `openai.gpt-oss-120b-1:0`, then `us.meta.llama3-3-70b-instruct-v1:0` (tried in that order) | Plain-language paragraph of the measured values |
 | Output safety | Bedrock Guardrail `wound-scan-poc-narrate-guardrail`, version 2 (STANDARD tier, cross-region profile `us.guardrail.v1:0`) | Blocks diagnosis, staging, treatment and prognosis language |
@@ -183,7 +184,8 @@ Both buckets and the log groups use `RemovalPolicy.DESTROY`; the buckets also se
 
 ```json
 // Request (application/json)
-{ "image": "<base64 JPEG/PNG>", "points": [[x, y]], "labels": [1], "multimask_output": true }
+{ "image": "<base64 JPEG/PNG>", "points": [[x, y], [x2, y2]], "labels": [1, 0], "multimask_output": true }
+// labels: 1 = positive point (on the wound), 0 = negative point (on the surrounding surface)
 
 // Response (application/json)
 { "masks": ["<base64 PNG, 0/255, same size as input>", "..."], "scores": [0.97, 0.91, 0.88],
@@ -243,13 +245,24 @@ Backoff rate is 2 for all steps. `PipelineError` (a deterministic, user-meaningf
 
 ### Step 2 - SEGMENT
 
-1. Prompt = the **image centre** (`w/2, h/2`), a single positive point.
-2. Calls the SAM endpoint with `multimask_output: true` (read timeout 120 s, one SDK attempt; retries are left to Step Functions).
-3. Chooses the mask that contains the prompt, covers 0.05 %-50 % of the frame and touches the image border on less than 5 % of its perimeter, ranked by SAM score. Then morphological open/close, the component at the prompt, and hole filling.
-4. If the endpoint raises an error and `retryCount < 2`, the error is re-raised so Step Functions retries. On the last attempt (or if SAM returns no plausible mask, or the endpoint is not configured) the **depth fallback** runs: fit a plane to an annulus around the centre (0.15-0.40 of the image size; RMSE must be at most 1.5 mm), take pixels recessed more than 1.2 mm, accept only if the region is 0.05 %-12 % of the frame.
-5. Rejects an implausible wound size (outside 0.05 %-50 % of the frame) or a failed fallback with a `PipelineError`.
-6. Computes the **peri-wound ring**: pixels outside the wound within 20 mm (3D distance) of its boundary.
-7. Writes `segment.npz`, `mask.png`, `ring.png`, `overlay.jpg` and `segment.json` to the state bucket.
+SEGMENT is a two-pass process: SAM proposes masks, a **wound locator** finds where the wound is, and the final mask is chosen by agreement between the two. A centre-point prompt alone fails when the wound is not exactly centred, because SAM's most confident mask is then the whole plate, limb or table.
+
+1. **First SAM pass.** Prompt = the image centre (`w/2, h/2`), one positive point, `multimask_output: true` (read timeout 120 s, one SDK attempt; retries are left to Step Functions).
+2. **Locate the container.** From SAM's first-pass masks (and the holes in its background masks, all at 1/4 resolution) the locator picks the *container*: the plate or skin region the wound sits on. It must cover 2 %-60 % of the frame, have solidity of at least 0.85 and an aspect ratio of at most 2.5, and not touch the image border.
+3. **Locate the wound on the container.** Inside the container (eroded to stay off its rim) it builds a saliency map from the colour difference against the surface median (specular glare is suppressed) plus LiDAR relief against a robust quadratic surface fit, weighted toward the container centre. Fragments within 3 locator pixels are merged. A candidate region must cover 0.4 %-60 % of the container, have an aspect ratio of at most 3.5 (rejects scale bars, text and plate edges) and a mean colour difference of at least 0.30 (rejects relief-only blobs such as engraved marks or LiDAR noise).
+4. **Second SAM pass** (when a region was located). The prompt moves to a point deep inside the located region, with up to four negative points on the container away from it. The final mask is the SAM mask (from both passes) with the best overlap with the located region (`method = sam_vit_b_located`). Masks are rejected if they are most of the container (over 60 %), touch the border, or spill off the container. A mask is accepted if its IoU with the region is at least 0.20, or if it holds at least 70 % of the region without growing beyond 6x its area. When the best-IoU mask covers under 90 % of the region, a fuller mask (at least 95 % cover, at most 3x the area, SAM score not lower) is preferred.
+5. **No agreeing mask.** If a region was located but no SAM mask matches it, the step fails with `Could not confirm the wound outline: segmentation and the wound locator disagree`, instead of reporting numbers the model does not confirm.
+6. **No region located.** If the container was found but no wound on it, SAM is prompted again at the container centre (not the image centre, which may sit on a scale bar). The mask is then chosen as before: it contains the prompt, covers 0.05 %-50 % of the frame and touches the border on under 5 % of its perimeter, ranked by SAM score (`method = sam_vit_b`).
+7. **Clean-up and fallback.** Open/close, the component at the prompt, and hole filling are applied. If the endpoint raises an error and `retryCount < 2`, the error is re-raised so Step Functions retries. On the last attempt, or if SAM returned no plausible mask, or the endpoint is not configured, the **depth fallback** runs: fit a plane to an annulus around the centre (0.15-0.40 of the image size; RMSE at most 1.5 mm), take pixels recessed more than 1.2 mm, accept only if the region is 0.05 %-12 % of the frame (`method = depth_fallback`).
+8. **Quality gates.** The final mask is rejected with a `PipelineError` if it:
+   - covers less than 0.05 % or more than 50 % of the frame;
+   - touches the image edge (more than 0.5 % of its perimeter), so it is not an isolated wound;
+   - covers more than 60 % of the located container (the wound could not be separated from the surface);
+   - has solidity below 0.60 (too ragged to be a wound outline).
+
+   Each message ends with *"Centre the wound in the frame and rescan."* and is shown to the person holding the phone.
+9. Computes the **peri-wound ring**: pixels outside the wound within 20 mm (3D distance) of its boundary.
+10. Writes `segment.npz`, `mask.png`, `ring.png`, `overlay.jpg` and `segment.json` (which also records the locator details: container and region fractions, prompt, negatives, IoU) to the state bucket.
 
 ### Step 3 - COMPUTE
 
@@ -265,7 +278,7 @@ Backoff rate is 2 for all steps. `PipelineError` (a deterministic, user-meaningf
 | `depth_mm` | 99th percentile of the recess (distance below the reference plane) of valid wound pixels |
 | `peri_wound_area_cm2` | Sum of pixel footprints on the plane inside the 20 mm ring |
 
-4. Rounding: millimetres to 1 decimal, square centimetres to 2 decimals. Fails with a `PipelineError` if length, width, bed area or peri-wound area is not greater than zero.
+4. Rounding: millimetres to 1 decimal, square centimetres to 2 decimals. Fails with a `PipelineError` if length, width, bed area or peri-wound area is not greater than zero, or if the measured length exceeds **150 mm** (treated as the segmentation having picked the background).
 5. Writes `processed/{scanId}/measurements.json` (assets bucket) and `geometry.npz` (state bucket). The JSON also carries a `quality` block (see [Data Model](#data-model)).
 
 ### Step 4 - GENERATE_DIAGRAMS
@@ -284,7 +297,13 @@ See [Narration and Guardrail Pipeline](#narration-and-guardrail-pipeline). Write
 | Minimum centre depth validity | 0.3 | `steps.py` |
 | Frame score weights | 0.7 sharpness / 0.3 depth validity | `steps.py` |
 | Analysis grid long side | 1024 px | `imaging.py` |
-| Wound area bounds (SAM) | 0.05 % - 50 % of frame | `segmentation.py` |
+| Wound area bounds | 0.05 % - 50 % of frame | `segmentation.py` |
+| Locator working scale | 1/4 of the analysis grid | `segmentation.py` |
+| Container area / solidity / aspect | 2 %-60 % of frame / at least 0.85 / at most 2.5 | `segmentation.py` |
+| Located region area / aspect / mean colour difference | 0.4 %-60 % of container / at most 3.5 / at least 0.30 | `segmentation.py` |
+| SAM mask vs. located region | IoU at least 0.20, or cover at least 0.70 with growth at most 6x | `segmentation.py` |
+| Wound vs. container size / minimum solidity | at most 60 % / 0.60 | `segmentation.py`, `steps.py` |
+| Maximum measured wound length | 150 mm | `steps.py` |
 | Depth-fallback max area / plane RMSE / min recess | 12 % / 1.5 mm / 1.2 mm | `segmentation.py` |
 | Peri-wound ring width | 20 mm | `geometry.py` |
 | Plane RANSAC | 300 iterations, 1.5 mm inliers | `geometry.py` |
@@ -362,7 +381,7 @@ The state machine itself writes `PROCESSING` (with `executionArn`, `startedAt`, 
 ### Results Retrieval
 
 ```
-1. iOS polls GET /scans/{id}/status every 3 s (maximum 10 attempts)
+1. iOS polls GET /scans/{id}/status every 3 s (maximum 60 attempts, 3 minutes)
 2. On COMPLETE: GET /scans/{id}/results
      - ApiHandlerLambda reads processed/{id}/measurements.json and narration.txt from S3
      - returns presigned GET URLs (3600 s) for diagram_top.svg and diagram_cross.png
@@ -375,7 +394,7 @@ The state machine itself writes `PROCESSING` (with `executionArn`, `startedAt`, 
 |-----------|-----------|
 | Fewer than 25 files uploaded | Scan stays `UPLOADING`; nothing times it out |
 | SQS message processing error | Retried; after 3 receives moved to the DLQ |
-| Deterministic pipeline problem (bad depth, no wound found, zero measurement) | `PipelineError`, no retry, scan `FAILED` with a readable message |
+| Deterministic pipeline problem (bad depth, no wound found, segmentation quality gate, zero or implausible measurement) | `PipelineError`, no retry, scan `FAILED` with a readable message that the status endpoint returns to the app |
 | Transient error (SageMaker cold start, Bedrock throttling) | Retried per [Retry policy](#retry-policy) |
 | Segmentation unavailable after retries | Depth-based fallback, otherwise `FAILED` |
 | Narration rejected by every model | Deterministic template; `FAILED` only if the template is also rejected |
@@ -429,9 +448,22 @@ Upload each file with an HTTP `PUT` of the raw bytes to its URL. URLs are valid 
 
 `status` is one of `UPLOADING`, `PROCESSING`, `COMPLETE`, `FAILED`.
 
+When `status` is `FAILED`, the response also carries the failure reason and the step that failed, so the app can show a specific message instead of a generic error:
+
+```json
+{
+  "scanId": "6e5cb8b3-94b6-4bad-be07-8e17339f07ef",
+  "status": "FAILED",
+  "error": "The segmented region touches the image edge, so it is not an isolated wound. Centre the wound in the frame and rescan.",
+  "failedStep": "SEGMENT"
+}
+```
+
+`error` is the message stored by the workflow with its `<STEP> failed: ` prefix removed, capped at 500 characters; it falls back to `Scan processing failed.` when none is stored. `failedStep` is omitted if unknown.
+
 | Code | Body | Cause |
 |------|------|-------|
-| 200 | `{scanId, status}` | Scan found |
+| 200 | `{scanId, status}` (plus `error`, `failedStep` when `FAILED`) | Scan found |
 | 400 | `{"error": "Missing scanId"}` | No path parameter |
 | 404 | `{"error": "Scan not found"}` | Unknown `scanId` |
 
@@ -452,7 +484,7 @@ Upload each file with an HTTP `PUT` of the raw bytes to its URL. URLs are valid 
     "units": { "length_mm": "mm", "width_mm": "mm", "bed_area_cm2": "cm2", "depth_mm": "mm", "peri_wound_area_cm2": "cm2" },
     "meta": {
       "scanId": "6e5cb8b3-94b6-4bad-be07-8e17339f07ef",
-      "segmentation": "sam_vit_b",
+      "segmentation": "sam_vit_b_located",
       "samScore": 0.97,
       "periWoundRingMm": 20.0,
       "quality": { "plane_source": "peri_wound_ring", "plane_rmse_mm": 0.4, "ring_coverage": 0.98, "...": "..." },
@@ -475,7 +507,7 @@ Upload each file with an HTTP `PUT` of the raw bytes to its URL. URLs are valid 
 | 400 | `{"error": "Missing scanId"}` | No path parameter |
 | 404 | `{"error": "Scan not found"}` | Unknown `scanId` |
 | 409 | `{scanId, status, error: "Results not available. Scan is currently <status>."}` | Scan is `UPLOADING` or `PROCESSING` |
-| 422 | `{scanId, status: "FAILED", error: "<step> failed: <message>"}` | Pipeline failed; `error` is capped at 1000 characters |
+| 422 | `{scanId, status: "FAILED", error: "<message>"}` | Pipeline failed; same cleaned `error` as the status endpoint (step prefix removed, capped at 500 characters) |
 | 500 | `{"error": "measurements.json not found in S3."}` or `narration.txt ...` | Scan marked `COMPLETE` but an output file is missing |
 
 Any other path returns the API Gateway default `404 {"message":"Not Found"}`.
@@ -516,9 +548,9 @@ Partition key `id` (string, the `scanId`). `status` is an ordinary attribute, no
 | `executionArn` | UploadCoordinator, `MarkProcessing` | Step Functions execution ARN |
 | `startedAt` | `MarkProcessing` | Execution start time |
 | `completedAt` | `MarkComplete` | Time of completion |
-| `segmentation` | `MarkComplete` | `sam_vit_b` or `depth_fallback` |
+| `segmentation` | `MarkComplete` | `sam_vit_b_located`, `sam_vit_b` or `depth_fallback` |
 | `narrationSource` | `MarkComplete` | `bedrock` or `template` |
-| `error` | `MarkFailed`, UploadCoordinator | Failure message (`<STEP> failed: ...`) |
+| `error` | `MarkFailed`, UploadCoordinator | Failure message stored as `<STEP> failed: ...` (the API returns it without the prefix) |
 | `failedStep` / `failedAt` | `MarkFailed` | `START`, `PREPROCESS`, `SEGMENT`, `COMPUTE`, `GENERATE_DIAGRAMS` or `NARRATE`, and when |
 
 ### S3 layout
@@ -550,7 +582,7 @@ Depth pixel `(u, v)` maps to RGB pixel `((u + 0.5) * W / w - 0.5, (v + 0.5) * H 
 | `bed_area_cm2`, `peri_wound_area_cm2` | number | Square centimetres, 2 decimals |
 | `units` | object | Unit label per measurement |
 | `meta.scanId`, `meta.generatedAt` | string | Identity and UTC timestamp |
-| `meta.segmentation` | string | `sam_vit_b` or `depth_fallback` |
+| `meta.segmentation` | string | `sam_vit_b_located` (wound located, SAM mask confirmed), `sam_vit_b` (centre or container prompt) or `depth_fallback` |
 | `meta.samScore` | number or null | Predicted IoU of the chosen SAM mask |
 | `meta.periWoundRingMm` | number | 20.0 |
 | `meta.quality` | object | `plane_source`, `plane_points`, `plane_rmse_mm`, `max_recess_mm`, `mean_recess_mm`, `max_raise_mm`, `perimeter_mm`, `ring_coverage`, `camera_distance_mm`, `wound_valid_fraction`, `wound_pixels` |
@@ -651,6 +683,12 @@ Lambda memory and timeouts are listed under [Compute](#compute-lambda-functions)
 
 **Rationale**: SAM gives the better outline, so a cold start should not silently degrade quality. The fallback is deliberately strict (flat surroundings, low plane RMSE, compact recess) and fails the scan rather than returning implausible numbers.
 
+### 5b. Locate the wound before choosing a SAM mask
+
+**Decision**: SEGMENT does not trust SAM's highest-scoring mask for a centre prompt. A locator finds the surface the wound sits on and the most salient compact region on it (colour plus LiDAR relief); SAM is prompted again on that region, with negative points on the surrounding surface, and the final mask must agree with it. If SAM and the locator disagree, the scan fails.
+
+**Rationale**: When the wound is not exactly centred, SAM's most confident mask is the whole plate, limb or table. Refusing to report numbers for an outline the model does not confirm is preferred over a confident but wrong measurement. The quality gates (isolated region, size relative to the surface, solidity, maximum length of 150 mm) turn residual failures into a message asking the user to recentre and rescan.
+
 ### 6. Measurements on the reference plane
 
 **Decision**: Length, width and area are measured on the wound outline projected onto a plane fitted to the surrounding skin; depth is the 99th-percentile recess below that plane.
@@ -735,12 +773,15 @@ PoC-woundscan/
 │       ├── synthetic.py                   # Synthetic wound-phantom bundles with ground truth
 │       ├── local_run.py                   # Runs the 5 steps locally against a fake S3
 │       ├── e2e_api.py                     # End-to-end run against the deployed API
+│       ├── replay_local.py                # Replays captured scans (synced from S3) through the steps locally
+│       ├── fiducial_scale_check.py        # LiDAR scale check from the phantom plate's four fiducial dots
+│       ├── test_fiducial_scale.py         # pytest for the fiducial check (synthetic plate)
 │       └── sam_demo.py, sam_gray_sets.py  # SAM contact sheets / greyscale sets on real photos
 │
 └── iOS/
     ├── AlbaceteMedDev.xcodeproj
     └── AlbaceteMedDev/
-        ├── Resources/Info.plist
+        ├── Resources/{Info.plist,Assets.xcassets}   # app icon
         └── Sources/{App,Capture,Networking,Results,Views,Constants}/
 ```
 
@@ -757,7 +798,7 @@ PoC-woundscan/
 
 ### Offline Test Suite
 
-`Backend/tests/test_pipeline.py` needs only `numpy`, `pillow` and `pytest` (no AWS). For each of three synthetic phantoms (`ellipse-42x29x6`, `round-30x30x4`, `long-60x20x3`) it runs the five steps with a fake SAM and the template narration, and asserts against exact ground truth:
+The suite in `Backend/tests` needs `numpy`, `pillow`, `boto3` (imported at module level by `woundlib`, no AWS credentials or calls) and `pytest`. It has 8 tests, all passing at the time of writing (`python -m pytest -q`). `test_pipeline.py` has six: for each of three synthetic phantoms (`ellipse-42x29x6`, `round-30x30x4`, `long-60x20x3`) it runs the five steps with a fake SAM and the template narration, and asserts against exact ground truth:
 
 | Measurement | Tolerance |
 |-------------|-----------|
@@ -765,7 +806,18 @@ PoC-woundscan/
 | Depth | 0.5 mm |
 | Bed area, peri-wound area | 5 % |
 
-It also checks that frame 4 (the sharp one) is selected, that depth-grid inference works for 256x192 and 256x144, and the labelling and narration-check helpers. The CDK test file `IaC/test/ia_c.test.ts` is a commented-out placeholder and does not test anything.
+It also checks that frame 4 (the sharp one) is selected, that depth-grid inference works for 256x192 and 256x144, and the labelling and narration-check helpers. `test_fiducial_scale.py` (two tests) checks the fiducial scale tool on a synthetic plate: dots detected, camera distance recovered within 3 mm and the LiDAR scale ratio within 0.03, and a clean `NO_DOTS` result when no plate is present.
+
+**Coverage gap:** the synthetic phantoms use a fake SAM and no plate surrounds the wound, so the wound locator finds no container and SEGMENT takes the centre-prompt path (`method = sam_vit_b`). The locator, the second SAM pass and the new quality gates are **not exercised by any automated test**; they are exercised only by replaying real scans with `replay_local.py`.
+
+**Phantom tooling**
+
+| Script | Purpose |
+|--------|---------|
+| `replay_local.py RAW_DIR OUT_DIR [scanId ...]` | Replays scans synced from S3 (`aws s3 sync s3://<assets>/scans/<scanId>/ RAW_DIR/<scanId>/`) through the pipeline steps with S3 redirected to a local directory. Uses the real SAM endpoint when `SAGEMAKER_ENDPOINT_NAME` is set (needs `sagemaker:InvokeEndpoint`), caches SAM candidates in `OUT_DIR/sam_cache` so re-runs are free and deterministic, and skips NARRATE |
+| `fiducial_scale_check.py` | For the W-series phantom plates (80 mm square with four dots on a concentric 64 mm square), derives the true camera distance from the dot spacing and compares it with the LiDAR depth at the dots. The ratio is the scale error that inflates every length and width (and areas by its square). Inputs: `--work OUT_DIR/state/work` or `--s3 SCAN_ID`; writes `fiducial_<id>.jpg` overlays and `fiducial_scale.json`. Phantoms only |
+
+The CDK test file `IaC/test/ia_c.test.ts` is a commented-out placeholder and does not test anything.
 
 ---
 
@@ -776,7 +828,7 @@ It also checks that frame 4 (the sharp one) is selected, that depth-grid inferen
 - AWS CLI v2 and credentials for account `962524581373` (see below)
 - Node.js and npm (the project is typed against `@types/node` 24; CDK CLI `aws-cdk` 2.1141.0 and `aws-cdk-lib` ^2.268.0 are installed locally by `npm install`)
 - Python 3 with `pip` and network access (used by CDK to bundle the layer locally; if it fails, Docker is used)
-- Python 3 to run `build_model.py` (standard library only) and the optional local tests (`numpy`, `pillow`, `pytest`)
+- Python 3 to run `build_model.py` (standard library only) and the optional local tests (`numpy`, `pillow`, `boto3`, `pytest`)
 - Bedrock access in `us-east-1` to `openai.gpt-oss-120b-1:0` and Llama 3.3 70B (`us.meta.llama3-3-70b-instruct-v1:0`), and permission to create guardrails with the cross-region `us.guardrail.v1:0` profile
 - For the iOS app: Xcode, an Apple developer team for signing, and a LiDAR-equipped iPhone (the Simulator has no LiDAR)
 
@@ -952,9 +1004,9 @@ aws stepfunctions start-execution \
 
 ### iOS App
 
-1. Open `iOS/AlbaceteMedDev.xcodeproj` in Xcode and set your own signing team (the project carries the original team and bundle id `com.nclouds.albacete-meddev`).
+1. Open `iOS/AlbaceteMedDev.xcodeproj` in Xcode. The project is configured with bundle id `com.albacete.woundscan`, display name `WoundScan-PoC` and a specific development team; select your own signing team if you are not a member of it.
 2. Set `AppConstants.API.baseURL` in `Sources/Constants/AppConstants.swift` if the API URL differs from the default.
-3. Set `AppConstants.Debug.previewScanId` to `nil` before any real use (see [Known Limitations](#known-limitations)).
+3. Keep `AppConstants.Debug.previewScanId` at `nil`. A non-nil value jumps straight to the results of that scan, and the results screen then always shows it instead of the scan just captured.
 4. Run on a LiDAR device; grant camera access when prompted.
 
 ### Destroying the Environment
@@ -976,7 +1028,7 @@ After deploying, verify the whole chain with a synthetic wound phantom whose tru
 
 ```bash
 cd Backend/tests
-python3 -m pip install numpy==2.5.4 pillow==12.3.0 pytest
+python3 -m pip install numpy==2.5.4 pillow==12.3.0 boto3 pytest
 python3 synthetic.py /tmp/bundle --preset ellipse-42x29x6
 ```
 
@@ -997,11 +1049,11 @@ python3 e2e_api.py /tmp/bundle             # uses the default API URL; override 
 
 The script performs `POST /scans`, uploads the 25 files, polls `/status` every 5 s (default timeout 900 s), calls `/results`, and downloads both diagrams. Expected: `GET /results -> 200` and measurements within the tolerances listed under [Offline Test Suite](#offline-test-suite). The first scan after a quiet period is slower because of the SageMaker cold start.
 
-> The synthetic bundle uses a red wound colour so the local fake SAM can threshold it. The deployed SAM endpoint segments the same image; confirm `meta.segmentation` is `sam_vit_b`. A value of `depth_fallback` means SAM was unavailable or returned no plausible mask.
+> The synthetic bundle uses a red wound colour so the local fake SAM can threshold it. The deployed SAM endpoint segments the same image; `meta.segmentation` should be `sam_vit_b_located` or `sam_vit_b`. A value of `depth_fallback` means SAM was unavailable or returned no plausible mask. A synthetic bundle has no surrounding plate, so it can legitimately fail a segmentation quality gate on the deployed pipeline; compare with `local_run.py`.
 
 ### Step 4 (optional): Inspect SAM behaviour on photos
 
-`sam_demo.py` and `sam_gray_sets.py` call the deployed endpoint with the exact SEGMENT post-processing and render contact sheets; on plain photos, which have no depth or scale, measurements are reported in pixels of the 1024-px analysis image.
+`sam_demo.py` and `sam_gray_sets.py` call the deployed endpoint with the SAM prompt and mask-selection logic of the centre-prompt path and render contact sheets; on plain photos, which have no depth or scale, measurements are reported in pixels of the 1024-px analysis image. They do not run the wound locator. To reproduce a real scan end to end, sync it from S3 and use `replay_local.py`.
 
 ### Troubleshooting
 
@@ -1014,12 +1066,15 @@ The script performs `POST /scans`, uploads the 25 files, polls `/status` every 5
 | `FAILED`: `No readable RGB frames in the capture bundle` | Frames missing or corrupt | Inspect uploaded `frame_*_rgb.jpg` |
 | `FAILED`: `No frame has usable LiDAR depth in the centre of the image` | Under 30 % valid depth in the image centre (too close, under 5 cm, too far, over 3 m, or reflective/dark surface) | Rescan with the wound centred and the device within the valid depth range (0.05-3.0 m) |
 | `FAILED`: `Segmentation failed: no wound region found at the image centre (...)` | SAM returned nothing plausible and the fallback was refused | Centre the wound; check the SAM error in `segment.json` |
-| `FAILED`: `Segmentation produced an implausible wound size (x% of the frame)` | Mask under 0.05 % or over 50 % of the frame | Reframe; the wound must fill a reasonable part of the view |
+| `FAILED`: `Segmentation produced an implausible wound size (x% of the frame). Centre the wound in the frame and rescan.` | Mask under 0.05 % or over 50 % of the frame | Reframe; the wound must fill a reasonable part of the view |
+| `FAILED`: `Could not confirm the wound outline: segmentation and the wound locator disagree.` | The locator found a region but no SAM mask matched it (glare, texture, several candidates) | Rescan with even lighting and no glare; replay with `replay_local.py` and inspect `segment.json` (`locator`) |
+| `FAILED`: `The segmented region touches the image edge...` / `Could not separate the wound from the surface around it.` / `The segmented region is too irregular...` | A segmentation quality gate rejected the mask | Centre the wound with margin on all sides; check `overlay.jpg` in the state bucket |
+| `FAILED`: `Measured length ... is implausible for a single wound (limit 150.0 mm)` | The segmentation picked the background | Rescan with the wound centred |
 | `FAILED`: `Measurement failed: ...` or `Measurement <field> is zero` | Too few valid depth samples or degenerate region | Rescan; review `quality` fields |
 | `FAILED`: `NARRATE failed: Narration failed: every model attempt and the template were rejected` | Model access not enabled, or guardrail/version problem | Check Bedrock model access in `us-east-1`, guardrail version and `narrate.json` attempts |
 | SEGMENT times out or errors | SageMaker cold start or endpoint not `InService` | `aws sagemaker describe-endpoint`; check `/aws/sagemaker/Endpoints/wound-scan-poc-sam-endpoint` |
 | `POST /scans` returns 500 | Body is not valid JSON | Send a JSON object |
-| iOS shows "Processing is taking longer than expected" | App stops polling after 10 attempts x 3 s (about 30 s), while the workflow may run up to 900 s | Re-check status with the API; see [Known Limitations](#known-limitations) |
+| iOS shows "Processing is taking longer than expected" | App stops polling after 60 attempts x 3 s (3 minutes), while the workflow may run up to 900 s | Re-check status with the API; see [Known Limitations](#known-limitations) |
 | Messages in the DLQ | Coordinator failed 3 times (for example `StartExecution` denied) | Read coordinator logs, fix the cause, then redrive the DLQ |
 
 ---
@@ -1043,59 +1098,59 @@ This is a proof of concept. The items below describe the implemented behaviour; 
 
 | # | Limitation |
 |---|------------|
-| 7 | Account, region, table name, bucket name and state machine ARN are **hard-coded** in `api_handler/index.py` and `upload_coordinator/index.py`; the API URL and a debug scan ID are hard-coded in the iOS app and `e2e_api.py`. Moving to another account, region or environment requires code edits. |
+| 7 | Account, region, table name, bucket name and state machine ARN are **hard-coded** in `api_handler/index.py` and `upload_coordinator/index.py`; the API URL is hard-coded in the iOS app and `e2e_api.py`. Moving to another account, region or environment requires code edits. |
 | 8 | Only one environment (`poc`) exists; there is no CI/CD pipeline. |
 | 9 | The SAM model artifact is built by hand on the deployer's machine (~375 MB download from Hugging Face) and is not versioned in the repository. The SageMaker log group is referenced, not created. |
 | 10 | `IaC/test/ia_c.test.ts` is a commented-out placeholder; there are no infrastructure tests. Unused leftovers remain in the code and config (`stepFunctions.sageMaker`, `layerEnabled`, `StepFunctionsExecutionRole`). |
-| 11 | The queue and DLQ visibility-timeout parameters are swapped inside `SQSQueue`; harmless today because both are 180 s. |
 
 ### Data lifecycle
 
 | # | Limitation |
 |---|------------|
-| 12 | There is no retention policy: no S3 lifecycle rules (buckets are versioned), no DynamoDB TTL, and no point-in-time recovery. Frames, intermediates and results accumulate. |
-| 13 | A scan with fewer than 25 uploaded files stays `UPLOADING` indefinitely; nothing expires or cleans it. |
-| 14 | Buckets, the table and log groups are removed (with their contents) by `cdk destroy`. |
-| 15 | There is no API to list or delete scans and no link between a scan and a patient or user. |
+| 11 | There is no retention policy: no S3 lifecycle rules (buckets are versioned), no DynamoDB TTL, and no point-in-time recovery. Frames, intermediates and results accumulate. |
+| 12 | A scan with fewer than 25 uploaded files stays `UPLOADING` indefinitely; nothing expires or cleans it. |
+| 13 | Buckets, the table and log groups are removed (with their contents) by `cdk destroy`. |
+| 14 | There is no API to list or delete scans and no link between a scan and a patient or user. |
 
 ### Measurement and AI
 
 | # | Limitation |
 |---|------------|
-| 16 | **Segmentation uses a single centre-point prompt**, so the wound must be at the image centre; multiple wounds or off-centre wounds are mis-segmented or rejected. The current iOS capture screen has no on-screen aiming reticle (the backend comments assume one). |
-| 17 | SAM ViT-B is a general-purpose model, not trained on wounds. Accuracy is validated only on three synthetic phantoms (length/width 1.0 mm, depth 0.5 mm, areas 5 %) and on photo demos measured in pixels. **There is no clinical validation**, and the output is labelled informational, not a diagnosis. |
-| 18 | Only the single best frame is measured; the other four frames contribute only to frame selection. There is no multi-frame fusion. Depth resolution is that of ARKit LiDAR (256x192), so small depths are noisy. |
-| 19 | The reference plane assumes locally flat skin. Strongly curved surfaces (heel, limb, joint) bias length, area and depth. Depth is the 99th-percentile recess, which depends on the plane fit. |
-| 20 | The peri-wound ring can be clipped by the frame edge or by invalid depth. `quality.ring_coverage` records this, but the iOS app does not show it. |
-| 21 | Depth is valid only between 0.05 m and 3.0 m, and at least 30 % of the image centre must have valid depth. |
-| 22 | The depth-based fallback is conservative (flat surroundings, plane RMSE at most 1.5 mm, area at most 12 %); when the scene does not meet these conditions it fails the scan rather than producing a result. |
-| 23 | Depth-to-RGB registration assumes both cover the same field of view (pure scaling). Device orientation is recorded but not used. |
+| 15 | **The wound must be on a recognisable surface and roughly centred.** SEGMENT first locates a "container" (plate or skin region: compact, solid, 2 %-60 % of the frame, not touching the border) and then the most salient region on it. Scans without such a surface fall back to the centre-point prompt, and multiple wounds or wounds near the frame edge are mis-segmented or rejected with a "centre the wound and rescan" message. The current iOS capture screen has no on-screen aiming reticle (the backend comments assume one). |
+| 16 | The locator and the quality gates are **heuristics with hand-set thresholds** (see [Pipeline constants](#pipeline-constants)), developed against phantom plates and a small set of captured scans. Their behaviour on real wounds, varied skin tones, lighting and body sites has not been characterised, and they can reject valid scans (for example colour-poor wounds, which fail the minimum colour-difference test) or accept a wrong region. When SAM and the locator disagree the scan fails rather than falling back. |
+| 17 | **No automated test covers the locator, the second SAM pass or the segmentation quality gates.** The offline suite uses synthetic phantoms with no surrounding plate and a fake SAM, so SEGMENT takes the centre-prompt path; the new logic is verified only by replaying real scans (`replay_local.py`). |
+| 18 | Scale depends on LiDAR depth. The repository includes `fiducial_scale_check.py` because LiDAR scale error inflates every length and width (areas by its square), but it works only on phantom plates with fiducial dots and **no correction is applied in the pipeline**; real wounds carry no fiducials. |
+| 19 | SAM ViT-B is a general-purpose model, not trained on wounds. Accuracy is validated only on three synthetic phantoms (length/width 1.0 mm, depth 0.5 mm, areas 5 %) and on photo demos measured in pixels. **There is no clinical validation**, and the output is labelled informational, not a diagnosis. |
+| 20 | Only the single best frame is measured; the other four frames contribute only to frame selection. There is no multi-frame fusion. Depth resolution is that of ARKit LiDAR (256x192), so small depths are noisy. |
+| 21 | The reference plane assumes locally flat skin. Strongly curved surfaces (heel, limb, joint) bias length, area and depth. Depth is the 99th-percentile recess, which depends on the plane fit. |
+| 22 | The peri-wound ring can be clipped by the frame edge or by invalid depth. `quality.ring_coverage` records this, but the iOS app does not show it. |
+| 23 | Depth is valid only between 0.05 m and 3.0 m, and at least 30 % of the image centre must have valid depth. |
+| 24 | The depth-based fallback is conservative (flat surroundings, plane RMSE at most 1.5 mm, area at most 12 %); when the scene does not meet these conditions it fails the scan rather than producing a result. |
+| 25 | Depth-to-RGB registration assumes both cover the same field of view (pure scaling). Device orientation is recorded but not used. |
 
 ### Narration
 
 | # | Limitation |
 |---|------------|
-| 24 | Claude is not available on this account; narration depends on `gpt-oss-120b` and Llama 3.3 70B. If both fail, a fixed template is used (`narrationSource = template`). |
-| 25 | English only. The local banned-word filter is strict (it also rejects words such as "normal", "care", "should") and can force retries. |
-| 26 | The guardrail v2 was tuned on 25 narrations and 12 probes (see source comment); it has not been tested at larger scale. |
+| 26 | Claude is not available on this account; narration depends on `gpt-oss-120b` and Llama 3.3 70B. If both fail, a fixed template is used (`narrationSource = template`). |
+| 27 | English only. The local banned-word filter is strict (it also rejects words such as "normal", "care", "should") and can force retries. |
+| 28 | The guardrail v2 was tuned on 25 narrations and 12 probes (see source comment); it has not been tested at larger scale. |
 
 ### Performance and operations
 
 | # | Limitation |
 |---|------------|
-| 27 | SageMaker Serverless cold starts take 30-90 s, with `maxConcurrency` 2 and 6144 MB (the serverless maximum). Throughput is limited to a few concurrent scans. |
-| 28 | The state machine times out at 900 s. |
-| 29 | **No monitoring:** no CloudWatch alarms (including on the DLQ), dashboards or X-Ray tracing are configured. |
-| 30 | Single account and region; no disaster-recovery configuration. |
+| 29 | SageMaker Serverless cold starts take 30-90 s, with `maxConcurrency` 2 and 6144 MB (the serverless maximum). Throughput is limited to a few concurrent scans. |
+| 30 | The state machine times out at 900 s. |
+| 31 | **No monitoring:** no CloudWatch alarms (including on the DLQ), dashboards or X-Ray tracing are configured. |
+| 32 | Single account and region; no disaster-recovery configuration. |
 
 ### iOS app
 
 | # | Limitation |
 |---|------------|
-| 31 | **Polling window is about 30 s** (`maxAttempts = 10` x 3 s; a `TODO` in the code says to restore 60) while the workflow may take minutes on a cold start. The app can report a timeout although the scan later completes, and the results screen polls with the same limit. |
-| 32 | `AppConstants.Debug.previewScanId` is set to a fixed scan ID, and `CaptureView` uses `previewScanId ?? completedScanId`. **With the current value, the results screen always shows the debug scan instead of the one just captured.** Set it to `nil` for real use. |
-| 33 | The capture view model calls the 5-frame burst for each of the 5 frames and keeps only the first frame of each, so consecutive frames are grabbed roughly 2.5 s apart instead of the configured 500 ms. The hold time is longer and the frames differ more than intended. |
-| 34 | The 25 files are uploaded one after another with no resume or offline queue; a failed upload aborts the scan and leaves it `UPLOADING`. |
-| 35 | The results screen shows four of the five measurements (peri-wound area is returned by the API but not displayed). |
+| 33 | The app polls for 3 minutes (60 attempts x 3 s), enough for a SageMaker cold start but shorter than the 900 s the workflow may take in the worst case (retries plus cold start). The app can then report a timeout although the scan later completes, and the results screen polls with the same limit. |
+| 34 | The capture view model calls the 5-frame burst for each of the 5 frames and keeps only the first frame of each, so consecutive frames are grabbed roughly 2.5 s apart instead of the configured 500 ms. The hold time is longer and the frames differ more than intended. |
+| 35 | The 25 files are uploaded one after another with no resume or offline queue; a failed upload aborts the scan and leaves it `UPLOADING`. |
 | 36 | LiDAR-equipped devices only, iOS 16.0+, portrait only. |
 | 37 | The product is not validated or cleared as a medical device. The app and diagrams state that the numbers are informational only. |
