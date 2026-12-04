@@ -99,6 +99,9 @@ struct ResultsView: View {
                     MeasurementCard.bedArea(results.measurements.bedAreaCm2)
                     MeasurementCard.depth(results.measurements.depthMm)
                     MeasurementCard.periWoundArea(results.measurements.periWoundAreaCm2)
+                    if let volume = results.measurements.volumeMl {
+                        MeasurementCard.volume(volume, confidence: results.measurements.volumeEstimate?.confidence)
+                    }
                 }
                 .padding(.horizontal)
 

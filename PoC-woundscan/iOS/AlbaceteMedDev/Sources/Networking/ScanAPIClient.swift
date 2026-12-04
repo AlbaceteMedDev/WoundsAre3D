@@ -32,12 +32,23 @@ struct ScanResultsResponse: Decodable {
     let narration: String
 }
 
+/// Volume is LiDAR-only and always an estimate. "low" confidence means it is most
+/// likely an underestimate (e.g. wounds shallower than 7 mm).
+struct VolumeEstimate: Decodable {
+    let isEstimate: Bool
+    let confidence: String        // "medium" | "low"
+    let reasons: [String]
+}
+
 struct Measurements: Decodable {
     let lengthMm: Double
     let widthMm: Double
     let bedAreaCm2: Double
     let depthMm: Double
     let periWoundAreaCm2: Double
+    // Optional: scans processed before 2026-12-05 have no volume.
+    let volumeMl: Double?
+    let volumeEstimate: VolumeEstimate?
 
     enum CodingKeys: String, CodingKey {
         case lengthMm = "length_mm"
@@ -45,6 +56,8 @@ struct Measurements: Decodable {
         case bedAreaCm2 = "bed_area_cm2"
         case depthMm = "depth_mm"
         case periWoundAreaCm2 = "peri_wound_area_cm2"
+        case volumeMl = "volume_ml"
+        case volumeEstimate = "volume_estimate"
     }
 }
 
