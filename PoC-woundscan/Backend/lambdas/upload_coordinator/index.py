@@ -16,7 +16,18 @@ TABLE_NAME = "wound-scan-poc-session-schema"
 BUCKET_NAME = "wound-scan-poc-assets-962524581373-us-east-1-an"
 STATE_MACHINE_ARN = "arn:aws:states:us-east-1:962524581373:stateMachine:wound-scan-poc-workflow"
 
-EXPECTED_FILE_COUNT = 25  # 5 frames x 5 file types
+FILES_PER_FRAME = 5
+DEFAULT_FRAME_COUNT = 5     # burst capture: 25 files
+MAX_FRAME_COUNT = 40        # sweep capture
+
+
+def expected_file_count(scan):
+    """5 files per frame; the frame count is session.frameCount set by POST /scans."""
+    try:
+        n = int((scan.get("session") or {}).get("frameCount") or DEFAULT_FRAME_COUNT)
+    except (TypeError, ValueError):
+        n = DEFAULT_FRAME_COUNT
+    return FILES_PER_FRAME * max(1, min(MAX_FRAME_COUNT, n))
 
 
 class DecimalEncoder(json.JSONEncoder):
@@ -137,15 +148,16 @@ def process_s3_event(record):
         return
 
     # Count uploaded files
+    expected = expected_file_count(scan)
     uploaded_count = count_uploaded_files(scan_id)
-    logger.info(f"Scan {scan_id}: {uploaded_count}/{EXPECTED_FILE_COUNT} files uploaded.")
+    logger.info(f"Scan {scan_id}: {uploaded_count}/{expected} files uploaded.")
 
-    if uploaded_count < EXPECTED_FILE_COUNT:
+    if uploaded_count < expected:
         # Not all files are here yet, nothing to do
         return
 
-    # All 25 files uploaded — update status to PROCESSING and start workflow
-    logger.info(f"All {EXPECTED_FILE_COUNT} files uploaded for scan {scan_id}. Starting workflow.")
+    # Every file uploaded — update status to PROCESSING and start workflow
+    logger.info(f"All {expected} files uploaded for scan {scan_id}. Starting workflow.")
 
     session_data = scan.get("session", {})
 
