@@ -114,6 +114,141 @@ def make_bundle(out_dir, length=42.3, width=28.7, depth=6.2, distance=220.0, til
     return gt
 
 
+# ----------------------------------------------------------------------------- sweep bundles
+#
+# A sweep capture: the phone moves sideways across the wound, keeps it centred, and
+# saves every frame's ARKit cameraTransform. The scene is fixed in a world frame
+# (OpenCV axes, mm): skin plane through (0, 0, distance) facing the start camera,
+# elliptical paraboloid cavity, texture painted on the skin/bed (moves with the
+# surface, as real skin texture does). LiDAR depth is rendered and then blurred,
+# which reproduces the real failure: a cavity that reads too shallow.
+
+SW_RGB_W, SW_RGB_H = 1920, 1440          # ARKit 4:3 capture format used by the app
+SW_DEPTH_W, SW_DEPTH_H = 256, 192
+SW_FX = SW_FY = 1490.0
+SW_CX, SW_CY = 960.0, 720.0
+AR_TO_CV = np.diag([1.0, -1.0, -1.0, 1.0])
+
+
+def _look_at(cam, target):
+    """World-from-camera (OpenCV axes) for a camera at `cam` looking at `target`."""
+    z = target - cam
+    z = z / np.linalg.norm(z)
+    up = np.array([0.0, -1.0, 0.0])                       # image "up" = world -y
+    x = np.cross(up, z)
+    x = x / np.linalg.norm(x)
+    y = np.cross(z, x)
+    T = np.eye(4)
+    T[:3, 0], T[:3, 1], T[:3, 2], T[:3, 3] = x, y, z, cam
+    return T
+
+
+def _gauss(a, sigma):
+    """Separable Gaussian blur of a float grid (edge replicated)."""
+    r = int(3 * sigma + 0.5)
+    k = np.exp(-0.5 * (np.arange(-r, r + 1) / sigma) ** 2)
+    k /= k.sum()
+    p = np.pad(a, r, mode="edge")
+    p = np.apply_along_axis(lambda m: np.convolve(m, k, mode="valid"), 0, p)
+    return np.apply_along_axis(lambda m: np.convolve(m, k, mode="valid"), 1, p)
+
+
+def _ar_transform(T_cv):
+    """OpenCV world-from-camera (mm) -> ARKit cameraTransform list (m, column-major)."""
+    T = T_cv @ AR_TO_CV
+    T = T.copy()
+    T[:3, 3] /= 1000.0
+    return [float(v) for v in T.T.reshape(-1)]
+
+
+def _render(T, w, h, fx, fy, cx, cy, scene, iters=20):
+    """Ray-cast the cavity heightfield from camera pose T. Returns (z_cam_mm, s1, s2, inside, rec)."""
+    n, p0, ax1, ax2, a, b, depth = scene
+    u = (np.arange(w, dtype=np.float64)[None, :] - cx) / fx
+    v = (np.arange(h, dtype=np.float64)[:, None] - cy) / fy
+    dc = np.stack([u + 0 * v, v + 0 * u, np.ones((h, w))], -1)
+    d = dc @ T[:3, :3].T                                    # world ray directions
+    o = T[:3, 3]
+    nd = d @ n
+    rec = np.zeros((h, w))
+    for _ in range(iters):                                  # damped fixed point on the recess
+        t = (n @ p0 - n @ o - rec) / nd
+        X = o + d * t[..., None] - p0
+        s1, s2 = X @ ax1, X @ ax2
+        q = (s1 / a) ** 2 + (s2 / b) ** 2
+        rec = 0.5 * rec + 0.5 * np.where(q < 1, depth * (1 - q), 0.0)
+    # n points towards the cameras, so a recess moves the surface along -n:
+    # n.(o + t d - p0) = -rec. t is the camera-space z because d has unit z.
+    t = (n @ p0 - n @ o - rec) / nd
+    X = o + d * t[..., None] - p0
+    s1, s2 = X @ ax1, X @ ax2
+    q = (s1 / a) ** 2 + (s2 / b) ** 2
+    return t, s1, s2, q < 1, rec
+
+
+def make_sweep_bundle(out_dir, length=30.0, width=24.0, depth=10.0, distance=250.0, sweep_mm=80.0,
+                      frames=12, lidar_blur_px=3.0, noise_mm=0.3, seed=2):
+    """Write a sweep bundle (frames 1..N). The middle frame is the sharpest (reference)."""
+    os.makedirs(out_dir, exist_ok=True)
+    rng = np.random.default_rng(seed)
+    a, b = length / 2, width / 2
+    n = np.array([0.0, 0.0, -1.0])                          # skin faces the cameras (-z)
+    p0 = np.array([0.0, 0.0, distance])
+    ax1, ax2 = np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0])
+    scene = (n, p0, ax1, ax2, a, b, depth)
+
+    # Texture in surface coordinates (0.25 mm texels over 120 x 120 mm): blotchy skin.
+    tex_mm, half = 0.25, 60.0
+    N = int(2 * half / tex_mm)
+    noise = rng.normal(0, 1, (N, N))
+    noise = np.asarray(Image.fromarray(((noise * 40) + 128).clip(0, 255).astype(np.uint8))
+                       .filter(ImageFilter.GaussianBlur(1.2)), dtype=np.float64) - 128
+    coarse = np.asarray(Image.fromarray((rng.normal(128, 40, (N // 16, N // 16))).clip(0, 255).astype(np.uint8))
+                        .resize((N, N), Image.BICUBIC), dtype=np.float64) - 128
+
+    def texture(s1, s2):
+        iu = np.clip(((s1 + half) / tex_mm).astype(int), 0, N - 1)
+        iv = np.clip(((s2 + half) / tex_mm).astype(int), 0, N - 1)
+        return noise[iv, iu] * 0.5 + coarse[iv, iu] * 0.25
+
+    skin = np.array([224, 182, 160], dtype=np.float64)
+    bed = np.array([150, 40, 45], dtype=np.float64)
+    xs = np.linspace(-sweep_mm / 2, sweep_mm / 2, frames)
+    ref = frames // 2 + 1
+    sd = SW_DEPTH_W / SW_RGB_W
+    lw, lh = SW_RGB_W // 2, SW_RGB_H // 2
+    for i, x in enumerate(xs, start=1):
+        cam = np.array([x, 0.0, 0.0]) + rng.normal(0, 0.5, 3)
+        T = _look_at(cam, p0 + rng.normal(0, 1.0, 3))
+        _, s1, s2, inside, rec = _render(T, lw, lh, SW_FX / 2, SW_FY / 2, (SW_CX + .5) / 2 - .5,
+                                         (SW_CY + .5) / 2 - .5, scene)
+        col = np.where(inside[..., None], bed, skin) * (1 - 0.012 * rec[..., None])
+        img = np.clip(col + texture(s1, s2)[..., None], 0, 255).astype(np.uint8)
+        im = Image.fromarray(img).resize((SW_RGB_W, SW_RGB_H), Image.BICUBIC)
+        if i != ref:
+            im = im.filter(ImageFilter.GaussianBlur(0.6))
+        im.save(os.path.join(out_dir, f"frame_{i}_rgb.jpg"), quality=92)
+
+        zt, *_ = _render(T, SW_DEPTH_W, SW_DEPTH_H, SW_FX * sd, SW_FY * sd, (SW_CX + .5) * sd - .5,
+                         (SW_CY + .5) * sd - .5, scene)
+        zl = _gauss(zt, lidar_blur_px) if lidar_blur_px else zt
+        dd = (zl + rng.normal(0, noise_mm, zl.shape)) / 1000.0
+        dd.astype("<f4").tofile(os.path.join(out_dir, f"frame_{i}_depth.bin"))
+        np.full((SW_DEPTH_H, SW_DEPTH_W), 2, dtype=np.uint8).tofile(os.path.join(out_dir, f"frame_{i}_confidence.bin"))
+        with open(os.path.join(out_dir, f"frame_{i}_intrinsics.json"), "w") as f:
+            json.dump({"fx": SW_FX, "fy": SW_FY, "cx": SW_CX, "cy": SW_CY, "width": SW_RGB_W, "height": SW_RGB_H}, f)
+        with open(os.path.join(out_dir, f"frame_{i}_metadata.json"), "w") as f:
+            json.dump({"frameIndex": i, "timestamp": 1000.0 + 0.15 * i, "deviceOrientation": "faceUp",
+                       "capturedAt": "2026-12-05T12:00:00Z", "synthetic": True, "captureMode": "sweep",
+                       "depthSource": "sceneDepth", "cameraTransform": _ar_transform(T)}, f)
+    gt = ground_truth(length, width, depth)
+    with open(os.path.join(out_dir, "ground_truth.json"), "w") as f:
+        json.dump({"params": {"length": length, "width": width, "depth": depth, "distance_mm": distance,
+                              "sweep_mm": sweep_mm, "frames": frames, "lidar_blur_px": lidar_blur_px},
+                   "expected": gt}, f, indent=2)
+    return gt
+
+
 PRESETS = {
     # name: (length, width, depth, distance, tilt, rotation)
     "ellipse-42x29x6": (42.3, 28.7, 6.2, 220, 8, 20),

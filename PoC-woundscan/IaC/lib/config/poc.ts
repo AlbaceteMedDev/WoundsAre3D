@@ -50,8 +50,8 @@ export const pocConfig: EnvironmentConfig = {
             runtime: lambda.Runtime.PYTHON_3_13,
             handlerName: "index.handler",
             codePath: "Backend/lambdas/step_functions/preprocess",
-            timeoutInSeconds: 120,
-            memorySize: 2048,          // decodes five 3840x2160 JPEGs
+            timeoutInSeconds: 180,
+            memorySize: 3008,          // decodes up to 40 frames (sweep capture)
             layerEnabled: false,
             pipelineLayer: true
         },
@@ -71,8 +71,8 @@ export const pocConfig: EnvironmentConfig = {
             runtime: lambda.Runtime.PYTHON_3_13,
             handlerName: "index.handler",
             codePath: "Backend/lambdas/step_functions/compute",
-            timeoutInSeconds: 120,
-            memorySize: 2048,
+            timeoutInSeconds: 300,     // multi-view stereo on sweep captures (numpy, CPU-bound)
+            memorySize: 4096,          // more memory = more vCPU; stereo cost volume ~100 MB
             layerEnabled: false,
             pipelineLayer: true
         },

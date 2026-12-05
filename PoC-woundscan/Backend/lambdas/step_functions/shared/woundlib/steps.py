@@ -7,16 +7,18 @@ Handlers return a small JSON summary that Step Functions stores under
 import io
 import json
 import logging
+import os
 import time
 
 import numpy as np
 
-from . import diagrams, geometry, imaging, narration, segmentation
+from . import diagrams, geometry, imaging, multiview, narration, segmentation
 from .s3io import (PipelineError, get_bytes, get_json, get_npz, parse_event, processed_key,
                    put_bytes, put_json, put_npz, put_text, work_key)
 
 log = logging.getLogger(__name__)
-FRAME_COUNT = 5
+FRAME_COUNT = 5            # burst capture (default when the session does not say)
+MAX_FRAME_COUNT = 40       # sweep capture
 DEPTH_MIN_M, DEPTH_MAX_M = 0.05, 3.0
 MAX_WOUND_LENGTH_MM = 150.0
 
@@ -25,15 +27,26 @@ def _frame_key(prefix, i, kind):
     return f"{prefix}frame_{i}_{kind}"
 
 
+def frame_count(event):
+    """Frames in this capture: session.frameCount (sweep captures send more than 5)."""
+    try:
+        n = int((event.get("session") or {}).get("frameCount") or FRAME_COUNT)
+    except (TypeError, ValueError):
+        n = FRAME_COUNT
+    return max(1, min(MAX_FRAME_COUNT, n))
+
+
 # ============================================================================ PREPROCESS
 
 def preprocess(event):
-    """Score the 5 frames for sharpness, pick the best one and register its depth
-    map onto the RGB analysis grid."""
+    """Score the frames for sharpness, pick the best one and register its depth
+    map onto the RGB analysis grid. Every frame's ARKit camera pose is kept for the
+    multi-view depth refinement in compute."""
     scan_id, bucket, prefix, state = parse_event(event)
     t0 = time.time()
     scores, images = [], {}
-    for i in range(1, FRAME_COUNT + 1):
+    n_frames = frame_count(event)
+    for i in range(1, n_frames + 1):
         try:
             img = imaging.load_rgb(get_bytes(bucket, _frame_key(prefix, i, "rgb.jpg")))
         except PipelineError:
@@ -97,10 +110,17 @@ def preprocess(event):
     small.save(buf, format="JPEG", quality=92)
     put_bytes(state, work_key(scan_id, "best_rgb.jpg"), buf.getvalue(), "image/jpeg")
     meta = {}
-    try:
-        meta = get_json(bucket, _frame_key(prefix, i, "metadata.json"))
-    except Exception:
-        pass
+    poses = {}
+    for s in usable:
+        try:
+            md = get_json(bucket, _frame_key(prefix, s["frame"], "metadata.json"))
+        except Exception:
+            continue
+        if s["frame"] == i:
+            meta = md
+        t = md.get("cameraTransform")
+        if isinstance(t, list) and len(t) == 16:
+            poses[str(s["frame"])] = [float(v) for v in t]
     put_npz(state, work_key(scan_id, "preprocess.npz"),
             depth_m=reg_depth, valid=reg_valid,
             K=np.array([Ka["fx"], Ka["fy"], Ka["cx"], Ka["cy"]], dtype=np.float64))
@@ -111,6 +131,10 @@ def preprocess(event):
         "depthValidFraction": round(float(valid.mean()), 3),
         "medianDepthM": round(float(np.median(depth[valid])), 3) if valid.any() else None,
         "orientation": meta.get("deviceOrientation"),
+        "frameCount": n_frames,
+        "captureMode": meta.get("captureMode") or ("sweep" if n_frames > FRAME_COUNT else "burst"),
+        "intrinsicsRgb": {k: K[k] for k in ("fx", "fy", "cx", "cy") if k in K},
+        "cameraTransforms": poses,
         "frames": [{k: v for k, v in s.items() if not k.startswith("_")} for s in scores],
         "seconds": round(time.time() - t0, 2),
     }
@@ -265,12 +289,62 @@ def _load_masks(state, scan_id):
 
 # ============================================================================ COMPUTE
 
+def _multiview_refine(bucket, prefix, state, scan_id, depth_m, valid, K, wound, ring):
+    """Refine the reference depth with the other frames of a sweep capture (see multiview.py)."""
+    pre = get_json(state, work_key(scan_id, "preprocess.json"))
+    poses = {int(k): multiview.pose_cv(v) for k, v in (pre.get("cameraTransforms") or {}).items()}
+    ref_i = int(pre["bestFrame"])
+    if ref_i not in poses or len(poses) < 1 + multiview.MIN_VIEWS:
+        return depth_m, valid, {"used": False, "reason": f"{len(poses)} frames with camera poses "
+                                                         f"(need {1 + multiview.MIN_VIEWS})"}
+    T_ref = poses.pop(ref_i)
+    chosen = multiview.select_views(T_ref, poses)
+    if len(chosen) < multiview.MIN_VIEWS:
+        span = max((float(np.linalg.norm(T[:3, 3] - T_ref[:3, 3])) for T in poses.values()), default=0.0)
+        return depth_m, valid, {"used": False, "reason": f"camera moved only {span:.0f} mm during the capture "
+                                                         f"(stereo needs >= {multiview.MIN_BASELINE_MM:.0f} mm)"}
+    h, w = depth_m.shape
+    W, H = pre["rgbSize"]
+
+    def load(i):
+        img = imaging.load_rgb(get_bytes(bucket, _frame_key(prefix, i, "rgb.jpg")))
+        try:
+            Ki = get_json(bucket, _frame_key(prefix, i, "intrinsics.json"))
+            Ki = imaging.scale_intrinsics(Ki, Ki.get("width", W), Ki.get("height", H), w, h)
+        except Exception:
+            Ki = K
+        return multiview.gray(img, (w, h)), Ki
+
+    ref_gray, _ = load(ref_i)
+    sources = []
+    for i, _ in chosen:
+        g, Ki = load(i)
+        sources.append((g, multiview.relative(T_ref, poses[i]), Ki))
+    region = imaging.dilate(wound | ring, 4)
+    t = time.time()
+    out_d, out_v, info = multiview.refine(depth_m, valid, K, ref_gray, sources, region, wound)
+    info["frames"] = [int(i) for i, _ in chosen]
+    info["baselinesMm"] = [round(b, 1) for _, b in chosen]
+    info["seconds"] = round(time.time() - t, 2)
+    return out_d, out_v, info
+
+
 def compute(event):
     """3D projection, reference-plane fit, L/W/area/depth/peri-wound area."""
     scan_id, bucket, prefix, state = parse_event(event)
     t0 = time.time()
-    _, valid, K, points = _load_registered(state, scan_id)
+    depth_m, valid, K, points = _load_registered(state, scan_id)
     wound, ring = _load_masks(state, scan_id)
+    mv_info = {"used": False, "reason": "disabled"}
+    if os.environ.get("MULTIVIEW_DEPTH", "1") != "0":
+        try:
+            depth2, valid2, mv_info = _multiview_refine(bucket, prefix, state, scan_id, depth_m, valid, K, wound, ring)
+            if mv_info.get("used"):
+                depth_m, valid = depth2, valid2
+                points = imaging.backproject(depth_m, K)
+        except Exception as e:      # never fail a scan because the refinement failed
+            log.warning("multiview refinement failed: %s", e, exc_info=True)
+            mv_info = {"used": False, "reason": f"error: {type(e).__name__}: {e}"[:300]}
     try:
         m, geom, quality = geometry.measure(points, valid, wound, ring, K)
     except ValueError as e:
@@ -290,9 +364,12 @@ def compute(event):
     doc = dict(m)
     doc["units"] = {"length_mm": "mm", "width_mm": "mm", "bed_area_cm2": "cm2", "depth_mm": "mm",
                     "peri_wound_area_cm2": "cm2", "volume_ml": "ml"}
+    quality["depthSource"] = "multiview" if mv_info.get("used") else "lidar"
+    quality["multiview"] = mv_info
     conf, reasons = geometry.volume_confidence(m, quality)
+    source = ("LiDAR refined by multi-view stereo" if mv_info.get("used") else "LiDAR only")
     doc["volume_estimate"] = {"isEstimate": True, "confidence": conf, "reasons": reasons,
-                              "method": "column sum below the peri-wound reference plane (LiDAR only)"}
+                              "method": f"column sum below the peri-wound reference plane ({source})"}
     doc["meta"] = {"scanId": scan_id, "segmentation": seg.get("method"), "samScore": seg.get("samScore"),
                    "periWoundRingMm": geometry.PERI_WOUND_RING_MM, "quality": quality,
                    "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}

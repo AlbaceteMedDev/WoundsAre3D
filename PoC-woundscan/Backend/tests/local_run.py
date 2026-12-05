@@ -75,7 +75,9 @@ def run(bundle, out, sam="fake", narrate="template", scan_id="local-scan"):
     if narrate == "template":
         narration.generate = lambda model_id, m: narration.template(m)
         os.environ.pop("BEDROCK_GUARDRAIL_ID", None)
-    event = {"scanId": scan_id, "bucket": "assets", "prefix": f"scans/{scan_id}/frames/", "session": {},
+    n_frames = len([f for f in os.listdir(bundle) if f.startswith("frame_") and f.endswith("_rgb.jpg")])
+    event = {"scanId": scan_id, "bucket": "assets", "prefix": f"scans/{scan_id}/frames/",
+             "session": {"frameCount": n_frames},
              "retryCount": 2}
     timings = {}
     for name, fn in [("preprocess", steps.preprocess), ("segment", steps.segment), ("compute", steps.compute),

@@ -10,8 +10,8 @@ s3_client = boto3.client("s3", config=Config(signature_version="s3v4"))
 TABLE_NAME = "wound-scan-poc-session-schema"
 BUCKET_NAME = "wound-scan-poc-assets-962524581373-us-east-1-an"
 
-# TODO: Confirm exact file naming convention with iOS/Yogi
-# Assumption: 5 frames x 5 file types = 25 files
+# Each frame uploads 5 files. Burst captures send 5 frames (25 files); sweep captures
+# send session.frameCount frames (up to MAX_FRAME_COUNT) for multi-view depth.
 FRAME_FILE_TYPES = [
     "rgb.jpg",
     "depth.bin",
@@ -20,7 +20,17 @@ FRAME_FILE_TYPES = [
     "metadata.json",
 ]
 FRAME_COUNT = 5
+MAX_FRAME_COUNT = 40
 PRESIGNED_URL_EXPIRY = 3600  # 1 hour in seconds
+
+
+def frame_count(session):
+    """Frames announced by the app (session.frameCount), clamped; 5 when absent."""
+    try:
+        n = int(session.get("frameCount") or FRAME_COUNT)
+    except (TypeError, ValueError, AttributeError):
+        n = FRAME_COUNT
+    return max(1, min(MAX_FRAME_COUNT, n))
 
 # S3 output file keys (confirmed with Andres — processed/{scanId}/ prefix)
 RESULTS_FILES = {
@@ -31,10 +41,10 @@ RESULTS_FILES = {
 }
 
 
-def generate_frame_keys(scan_id):
-    """Generate S3 keys for all 25 frame files."""
+def generate_frame_keys(scan_id, n_frames=FRAME_COUNT):
+    """Generate S3 keys for every frame file (5 per frame)."""
     keys = []
-    for i in range(1, FRAME_COUNT + 1):
+    for i in range(1, n_frames + 1):
         for file_type in FRAME_FILE_TYPES:
             keys.append(f"scans/{scan_id}/frames/frame_{i}_{file_type}")
     return keys
@@ -51,6 +61,10 @@ def post_scans(event):
         body = json.loads(body)
 
     scan_id = str(uuid.uuid4())
+    if not isinstance(body, dict):
+        body = {}
+    n_frames = frame_count(body)
+    body["frameCount"] = n_frames            # the upload coordinator waits for 5 x this many files
 
     table = dynamodb.Table(TABLE_NAME)
     table.put_item(
@@ -61,7 +75,7 @@ def post_scans(event):
         }
     )
 
-    frame_keys = generate_frame_keys(scan_id)
+    frame_keys = generate_frame_keys(scan_id, n_frames)
     presigned_urls = {}
 
     for key in frame_keys:

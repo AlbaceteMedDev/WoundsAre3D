@@ -168,7 +168,9 @@ VOLUME_MIN_VALID_FRACTION = 0.8
 def volume_confidence(measurements, quality):
     """-> (confidence 'medium'|'low', list of reasons)."""
     reasons = []
-    if measurements["depth_mm"] < VOLUME_MIN_DEPTH_MM:
+    # The depth rule describes LiDAR smoothing; a multi-view (stereo) refined depth map
+    # measures the cavity directly, so the rule does not apply to it.
+    if quality.get("depthSource") != "multiview" and measurements["depth_mm"] < VOLUME_MIN_DEPTH_MM:
         reasons.append(f"depth below {VOLUME_MIN_DEPTH_MM:g} mm: LiDAR underestimates shallow cavities")
     if quality.get("wound_valid_fraction", 1.0) < VOLUME_MIN_VALID_FRACTION:
         reasons.append("less than 80% of the wound has depth samples")
