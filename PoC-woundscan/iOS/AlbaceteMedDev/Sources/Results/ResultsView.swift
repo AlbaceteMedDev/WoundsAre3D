@@ -101,8 +101,8 @@ struct ResultsView: View {
                     MeasurementCard.bedArea(results.measurements.bedAreaCm2)
                     MeasurementCard.depth(results.measurements.depthMm)
                     MeasurementCard.periWoundArea(results.measurements.periWoundAreaCm2)
-                    if let vol = results.measurements.volumeCm3 {
-                        MeasurementCard.volume(vol)
+                    if let volume = results.measurements.volumeMl {
+                        MeasurementCard.volume(volume, confidence: results.measurements.volumeEstimate?.confidence)
                     }
                 }
                 .padding(.horizontal)
@@ -246,4 +246,33 @@ struct AsyncImageView: View {
 
 #Preview {
     ResultsView(scanId: "6e5cb8b3-94b6-4bad-be07-8e17339f07ef")
+}
+
+// MARK: - Measurement cards preview (no network required)
+
+#Preview("Measurements with Volume") {
+    ScrollView {
+        VStack(alignment: .leading, spacing: 24) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Scan Results").font(.title2.bold())
+                Text("Scan #3").font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(.horizontal)
+            .padding(.top, 8)
+
+            Text("Measurements").font(.headline).padding(.horizontal)
+
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
+                MeasurementCard.length(42.3)
+                MeasurementCard.width(28.7)
+                MeasurementCard.bedArea(9.84)
+                MeasurementCard.depth(6.2)
+                MeasurementCard.periWoundArea(31.42)
+                MeasurementCard.volume(0.48, confidence: "low")
+            }
+            .padding(.horizontal)
+        }
+        .padding(.bottom, 32)
+    }
+    .background(Color(.systemGroupedBackground).ignoresSafeArea())
 }

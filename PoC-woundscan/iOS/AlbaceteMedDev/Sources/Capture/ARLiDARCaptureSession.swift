@@ -6,6 +6,8 @@
 // 500 ms intervals.
 
 import ARKit
+import CoreImage
+import ImageIO
 import UIKit
 import simd
 
@@ -14,7 +16,8 @@ import simd
 /// All data captured from a single ARKit LiDAR frame.
 struct CapturedFrame {
     let index: Int                          // 1-based frame number
-    let rgbImage: UIImage                   // Best-quality color frame
+    let rgbJPEG: Data                       // Colour frame, JPEG-encoded at capture time
+                                            // (a sweep holds ~30 frames; UIImages would need ~330 MB)
     let depthData: Data                     // Depth map as packed float32 (metres)
     let confidenceData: Data                // Confidence map as packed uint8 (0 low, 1 medium, 2 high)
     let intrinsics: CameraIntrinsics        // Camera intrinsic parameters
@@ -37,6 +40,7 @@ struct FrameMetadata: Encodable {
     let deviceOrientation: String
 
     // Capture conditions (added for QA; the backend ignores unknown keys).
+    let captureMode: String                 // "burst" or "sweep"
     let label: String?                      // Operator label, e.g. "W5 25cm matte"
     let deviceModel: String                 // e.g. "iPhone16,2"
     let systemVersion: String
@@ -310,7 +314,7 @@ final class ARLiDARCaptureSession: NSObject, ObservableObject {
             lastTimestamp = frame.timestamp
             let g = estimator.update(with: frame, force: true) ?? guidance
 
-            frames.append(try extractFrame(from: frame, index: frameIndex, guidance: g, label: label))
+            frames.append(try extractFrame(from: frame, index: frameIndex, guidance: g, label: label, mode: .burst))
 
             if frameIndex < AppConstants.Capture.frameCount {
                 try await Task.sleep(
@@ -319,6 +323,65 @@ final class ARLiDARCaptureSession: NSObject, ObservableObject {
             }
         }
 
+        capturedFrames = frames
+        return frames
+    }
+
+    // MARK: - Sweep Capture
+
+    /// Progress of a sweep: fraction of the target travel, and whether the phone is
+    /// moving too fast for sharp frames.
+    struct SweepProgress: Equatable {
+        var fraction: Double
+        var travelMeters: Float
+        var framesCaptured: Int
+        var tooFast: Bool
+    }
+
+    /// Captures frames every `sweepFrameIntervalSeconds` while the user slides the phone
+    /// sideways across the wound. Stops when the camera has travelled
+    /// `sweepTargetMeters`, after `sweepMaxFrames` frames or `sweepMaxSeconds`.
+    /// Every frame carries its ARKit camera pose; the backend uses the parallax between
+    /// frames to measure depth. Throws `sweepTooShort` if the phone barely moved.
+    @discardableResult
+    func captureSweep(label: String? = nil, progress: (@MainActor (SweepProgress) -> Void)? = nil) async throws -> [CapturedFrame] {
+        typealias C = AppConstants.Capture
+        guard isRunning else { throw CaptureError.sessionNotRunning }
+        guard !isCapturing else { throw CaptureError.captureAlreadyInProgress }
+
+        isCapturing = true
+        capturedFrames = []
+        defer { isCapturing = false }
+
+        var frames: [CapturedFrame] = []
+        var lastTimestamp: TimeInterval = 0
+        var start: simd_float3?
+        var travel: Float = 0
+        let began = Date()
+
+        while frames.count < C.sweepMaxFrames {
+            let frame = try await waitForValidFrame(after: lastTimestamp)
+            lastTimestamp = frame.timestamp
+            let g = estimator.update(with: frame, force: true) ?? guidance
+
+            let position = simd_make_float3(frame.camera.transform.columns.3)
+            if start == nil { start = position }
+            travel = max(travel, simd_distance(position, start!))
+
+            frames.append(try extractFrame(from: frame, index: frames.count + 1, guidance: g, label: label, mode: .sweep))
+            let tooFast = (g.speed ?? 0) > C.sweepMaxSpeedMetersPerSecond
+            progress?(SweepProgress(fraction: min(1, Double(travel / C.sweepTargetMeters)),
+                                    travelMeters: travel, framesCaptured: frames.count, tooFast: tooFast))
+
+            if travel >= C.sweepTargetMeters || Date().timeIntervalSince(began) >= C.sweepMaxSeconds {
+                break
+            }
+            try await Task.sleep(nanoseconds: UInt64(C.sweepFrameIntervalSeconds * 1_000_000_000))
+        }
+
+        guard travel >= C.sweepMinMeters else {
+            throw CaptureError.sweepTooShort(travelCm: travel * 100)
+        }
         capturedFrames = frames
         return frames
     }
@@ -344,20 +407,25 @@ final class ARLiDARCaptureSession: NSObject, ObservableObject {
     }
 
     /// Extracts all required data from an ARFrame.
-    private func extractFrame(from frame: ARFrame, index: Int, guidance g: CaptureGuidance, label: String?) throws -> CapturedFrame {
-        guard let rgbImage = UIImage(pixelBuffer: frame.capturedImage) else {
+    private func extractFrame(from frame: ARFrame, index: Int, guidance g: CaptureGuidance, label: String?,
+                              mode: AppConstants.Capture.Mode) throws -> CapturedFrame {
+        let quality: CGFloat = mode == .sweep ? AppConstants.Capture.sweepJPEGQuality : 0.92
+        guard let rgbJPEG = JPEGEncoder.encode(frame.capturedImage, quality: quality) else {
             throw CaptureError.imageConversionFailed
         }
 
-        // Prefer the temporally smoothed depth (less noise); fall back to the raw map.
+        // Burst: prefer the temporally smoothed depth (less noise). Sweep: prefer the raw
+        // per-frame map, because smoothing blends frames taken from different positions.
         let depthSource: String
         let depth: ARDepthData
-        if let smoothed = frame.smoothedSceneDepth {
-            depth = smoothed
-            depthSource = "smoothedSceneDepth"
-        } else if let raw = frame.sceneDepth {
-            depth = raw
-            depthSource = "sceneDepth"
+        let first = mode == .sweep ? frame.sceneDepth : frame.smoothedSceneDepth
+        let second = mode == .sweep ? frame.smoothedSceneDepth : frame.sceneDepth
+        if let d = first {
+            depth = d
+            depthSource = mode == .sweep ? "sceneDepth" : "smoothedSceneDepth"
+        } else if let d = second {
+            depth = d
+            depthSource = mode == .sweep ? "smoothedSceneDepth" : "sceneDepth"
         } else {
             throw CaptureError.noDepthDataAvailable
         }
@@ -386,6 +454,7 @@ final class ARLiDARCaptureSession: NSObject, ObservableObject {
             timestamp: frame.timestamp,
             capturedAt: ISO8601DateFormatter().string(from: Date()),
             deviceOrientation: deviceOrientationString(),
+            captureMode: mode.rawValue,
             label: label,
             deviceModel: DeviceInfo.model,
             systemVersion: DeviceInfo.systemVersion,
@@ -407,7 +476,7 @@ final class ARLiDARCaptureSession: NSObject, ObservableObject {
 
         return CapturedFrame(
             index: index,
-            rgbImage: rgbImage,
+            rgbJPEG: rgbJPEG,
             depthData: depthData,
             confidenceData: confidenceData,
             intrinsics: intrinsics,
@@ -507,6 +576,7 @@ enum CaptureError: LocalizedError {
     case captureAlreadyInProgress
     case noDepthDataAvailable
     case imageConversionFailed
+    case sweepTooShort(travelCm: Float)
 
     var errorDescription: String? {
         switch self {
@@ -520,7 +590,26 @@ enum CaptureError: LocalizedError {
             return "No depth data available. Ensure the camera has a clear view."
         case .imageConversionFailed:
             return "Could not read the camera image. Please try again."
+        case .sweepTooShort(let cm):
+            let target = Int(AppConstants.Capture.sweepTargetMeters * 100)
+            return String(format: "The phone moved only %.0f cm. Slide it slowly about %ld cm sideways "
+                          + "while keeping the wound inside the circle.", cm, target)
         }
+    }
+}
+
+// MARK: - JPEG from CVPixelBuffer
+
+enum JPEGEncoder {
+    /// One shared Core Image context: creating one per frame is expensive.
+    private static let context = CIContext()
+    private static let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+
+    /// Encodes the camera image (sensor orientation, as the intrinsics describe it).
+    static func encode(_ pixelBuffer: CVPixelBuffer, quality: CGFloat) -> Data? {
+        let image = CIImage(cvPixelBuffer: pixelBuffer)
+        let key = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
+        return context.jpegRepresentation(of: image, colorSpace: colorSpace, options: [key: quality])
     }
 }
 

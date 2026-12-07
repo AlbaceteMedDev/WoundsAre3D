@@ -128,6 +128,18 @@ struct CaptureView: View {
                 .multilineTextAlignment(.center)
                 .shadow(color: .black.opacity(0.9), radius: 4, x: 0, y: 1)
 
+        case .sweeping(let progress, let tooFast):
+            VStack(spacing: 10) {
+                Text(viewModel.captureState.statusMessage)
+                    .font(.subheadline.bold()).foregroundStyle(.white).multilineTextAlignment(.center)
+                ProgressView(value: progress)
+                    .progressViewStyle(.linear)
+                    .tint(tooFast ? .red : .orange)
+                    .animation(.easeInOut, value: progress)
+            }
+            .padding(.vertical, 14).padding(.horizontal, 16)
+            .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 14))
+
         case .uploading(let progress):
             VStack(spacing: 10) {
                 Text(viewModel.captureState.statusMessage)
@@ -184,7 +196,7 @@ struct CaptureView: View {
 
     private var scanButtonFill: Color {
         switch viewModel.captureState {
-        case .scanning: return .orange
+        case .scanning, .sweeping: return .orange
         case .uploading, .processing: return .gray
         case .failed: return .red
         default: return viewModel.guidance.isReady ? .white : .orange.opacity(0.6)
