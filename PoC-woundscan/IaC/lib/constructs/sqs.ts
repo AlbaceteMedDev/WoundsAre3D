@@ -23,7 +23,7 @@ export class SQSQueue extends Construct {
 
         const dlq = new sqs.Queue(this, `${id}-DLQ`, {
             queueName: `${props.queueName}-dlq`,
-            visibilityTimeout: Duration.seconds(props.visibilityTimeOut),
+            visibilityTimeout: Duration.seconds(props.dlqVisibilityTimeOut),
             redriveAllowPolicy: {
                 sourceQueues: [sqs.Queue.fromQueueArn(this, 'SourceQueueRef', sourceQueueArn)],
             }
@@ -31,7 +31,7 @@ export class SQSQueue extends Construct {
 
         this.sqs = new sqs.Queue(this, id, {
             queueName: props.queueName,
-            visibilityTimeout: Duration.seconds(props.dlqVisibilityTimeOut),
+            visibilityTimeout: Duration.seconds(props.visibilityTimeOut),
             deadLetterQueue: {
                 maxReceiveCount: props.dlqMaxReeceiveCount,
                 queue: dlq
