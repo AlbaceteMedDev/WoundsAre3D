@@ -30,6 +30,14 @@ struct CaptureView: View {
             Reticle(color: guidanceColor)
                 .allowsHitTesting(false)
 
+            // Label pinned to the very top of the screen
+            VStack {
+                labelField
+                    .padding(.top, 8)
+                Spacer()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
             VStack(spacing: 10) {
                 if viewModel.captureState.isActionable {
                     guidancePanel
@@ -73,12 +81,11 @@ struct CaptureView: View {
             .submitLabel(.done)
             .focused($labelFocused)
             .font(.subheadline.bold())
-            .foregroundStyle(.white)
-            .tint(.white)
+            .foregroundStyle(.black)
+            .tint(.black)
             .padding(.vertical, 10)
             .padding(.horizontal, 14)
-            .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.35), lineWidth: 1))
+            .background(.white, in: RoundedRectangle(cornerRadius: 10))
             .padding(.horizontal, 20)
             .disabled(!viewModel.captureState.isActionable)
     }
