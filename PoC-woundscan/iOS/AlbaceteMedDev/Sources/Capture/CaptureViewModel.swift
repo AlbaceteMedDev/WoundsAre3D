@@ -27,7 +27,7 @@ enum CaptureState: Equatable {
         case .idle:
             return "Centre the wound in the circle and tap Scan."
         case .scanning(let count):
-            return "Hold still — capturing frame \(min(count + 1, AppConstants.Capture.frameCount)) of \(AppConstants.Capture.frameCount)…"
+            return "Hold still — capturing frame \(max(1, count)) of \(AppConstants.Capture.frameCount)…"
         case .uploading(let progress):
             let pct = Int(progress * 100)
             return "Uploading… \(pct)%"
@@ -51,6 +51,7 @@ final class CaptureViewModel: ObservableObject {
     @Published private(set) var captureState: CaptureState = .idle
     @Published private(set) var completedScanId: String?
     @Published private(set) var guidance = CaptureGuidance()
+    @Published private(set) var completedScanNumber: Int = 0
 
     /// Operator label stored with the scan (e.g. "W5 25cm matte"). Remembered between scans
     /// so a test series only needs the changed part edited.
@@ -58,13 +59,17 @@ final class CaptureViewModel: ObservableObject {
         didSet { UserDefaults.standard.set(label, forKey: CaptureViewModel.labelKey) }
     }
 
+    // MARK: Private
+
     private static let labelKey = "scanLabel"
+    private static let scanCountKey = "totalScanCount"
     private static let maxConcurrentUploads = 6
 
     // MARK: Dependencies
 
     let captureSession = ARLiDARCaptureSession()
     private let apiClient = ScanAPIClient()
+    private var cancellables = Set<AnyCancellable>()
 
     init() {
         captureSession.$guidance
@@ -79,14 +84,25 @@ final class CaptureViewModel: ObservableObject {
 
     // MARK: - Public Actions
 
-    /// Starts the ARKit session.
+    /// Starts the ARKit session and observes any session-level errors.
     func startSession() {
+        // Forward any session error (e.g. LiDAR not supported) to captureState
+        // so the user sees a clear message instead of a silent black screen.
+        captureSession.$error
+            .compactMap { $0 }
+            .sink { [weak self] error in
+                guard let self, case .idle = self.captureState else { return }
+                self.captureState = .failed(error.localizedDescription)
+            }
+            .store(in: &cancellables)
+
         captureSession.start()
     }
 
     /// Stops the ARKit session.
     func stopSession() {
         captureSession.stop()
+        cancellables.removeAll()
     }
 
     /// Main scan action: capture → upload → poll until complete.
@@ -102,6 +118,16 @@ final class CaptureViewModel: ObservableObject {
     func reset() {
         captureState = .idle
         completedScanId = nil
+        completedScanNumber = 0
+    }
+
+    // MARK: - Scan Counter
+
+    /// Increments and persists the global scan count, returning the new number.
+    private static func nextScanNumber() -> Int {
+        let next = UserDefaults.standard.integer(forKey: scanCountKey) + 1
+        UserDefaults.standard.set(next, forKey: scanCountKey)
+        return next
     }
 
     // MARK: - Private Pipeline
@@ -131,6 +157,8 @@ final class CaptureViewModel: ObservableObject {
             try await pollUntilComplete(scanId: scanResponse.scanId)
 
             // Step 5 — Done
+            let scanNumber = Self.nextScanNumber()
+            completedScanNumber = scanNumber
             completedScanId = scanResponse.scanId
             captureState = .done(scanId: scanResponse.scanId)
 

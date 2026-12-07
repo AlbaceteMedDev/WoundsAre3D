@@ -6,11 +6,13 @@ import SwiftUI
 struct ResultsView: View {
 
     let scanId: String
+    let scanNumber: Int
     let onDismiss: (() -> Void)?
     @StateObject private var viewModel: ResultsViewModel
 
-    init(scanId: String, onDismiss: (() -> Void)? = nil) {
+    init(scanId: String, scanNumber: Int = 0, onDismiss: (() -> Void)? = nil) {
         self.scanId = scanId
+        self.scanNumber = scanNumber
         self.onDismiss = onDismiss
         _viewModel = StateObject(wrappedValue: ResultsViewModel(scanId: scanId))
     }
@@ -79,7 +81,7 @@ struct ResultsView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Scan Results")
                             .font(.title2.bold())
-                        Text("Scan \(scanId.prefix(8))…")
+                        Text(scanNumber > 0 ? "Scan #\(scanNumber)" : "Scan \(scanId.prefix(8))…")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -99,6 +101,9 @@ struct ResultsView: View {
                     MeasurementCard.bedArea(results.measurements.bedAreaCm2)
                     MeasurementCard.depth(results.measurements.depthMm)
                     MeasurementCard.periWoundArea(results.measurements.periWoundAreaCm2)
+                    if let vol = results.measurements.volumeCm3 {
+                        MeasurementCard.volume(vol)
+                    }
                 }
                 .padding(.horizontal)
 

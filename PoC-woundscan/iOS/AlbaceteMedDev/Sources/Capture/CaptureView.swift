@@ -31,13 +31,14 @@ struct CaptureView: View {
                 .allowsHitTesting(false)
 
             VStack(spacing: 10) {
-                labelField
                 if viewModel.captureState.isActionable {
                     guidancePanel
                 }
                 Spacer()
                 VStack(spacing: 12) {
-                    statusPanel.padding(.horizontal, 20)
+                    if !viewModel.captureState.isActionable {
+                        statusPanel.padding(.horizontal, 20)
+                    }
                     scanButton
                 }
                 .padding(.bottom, 48)
@@ -58,7 +59,7 @@ struct CaptureView: View {
         }
         .fullScreenCover(isPresented: $showResults, onDismiss: { viewModel.reset() }) {
             if let scanId = activeScanId {
-                ResultsView(scanId: scanId, onDismiss: { showResults = false })
+                ResultsView(scanId: scanId, scanNumber: viewModel.completedScanNumber, onDismiss: { showResults = false })
             }
         }
     }
@@ -71,11 +72,13 @@ struct CaptureView: View {
             .autocorrectionDisabled()
             .submitLabel(.done)
             .focused($labelFocused)
-            .font(.subheadline)
+            .font(.subheadline.bold())
             .foregroundStyle(.white)
-            .padding(.vertical, 8)
-            .padding(.horizontal, 12)
-            .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 10))
+            .tint(.white)
+            .padding(.vertical, 10)
+            .padding(.horizontal, 14)
+            .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.35), lineWidth: 1))
             .padding(.horizontal, 20)
             .disabled(!viewModel.captureState.isActionable)
     }
@@ -117,38 +120,51 @@ struct CaptureView: View {
 
     @ViewBuilder
     private var statusPanel: some View {
-        VStack(spacing: 10) {
+        switch viewModel.captureState {
+        case .scanning:
             Text(viewModel.captureState.statusMessage)
-                .font(.subheadline)
+                .font(.subheadline.bold())
                 .foregroundStyle(.white)
                 .multilineTextAlignment(.center)
+                .shadow(color: .black.opacity(0.9), radius: 4, x: 0, y: 1)
 
-            if case .uploading(let progress) = viewModel.captureState {
+        case .uploading(let progress):
+            VStack(spacing: 10) {
+                Text(viewModel.captureState.statusMessage)
+                    .font(.subheadline).foregroundStyle(.white).multilineTextAlignment(.center)
                 ProgressView(value: progress)
                     .progressViewStyle(.linear)
                     .tint(.green)
                     .animation(.easeInOut, value: progress)
             }
+            .padding(.vertical, 14).padding(.horizontal, 16)
+            .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 14))
 
-            if case .processing = viewModel.captureState {
-                ProgressView()
-                    .progressViewStyle(.circular)
-                    .tint(.white)
-                    .scaleEffect(1.1)
+        case .processing:
+            VStack(spacing: 10) {
+                Text(viewModel.captureState.statusMessage)
+                    .font(.subheadline).foregroundStyle(.white).multilineTextAlignment(.center)
+                ProgressView().progressViewStyle(.circular).tint(.white).scaleEffect(1.1)
             }
+            .padding(.vertical, 14).padding(.horizontal, 16)
+            .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 14))
 
-            if case .failed = viewModel.captureState {
+        case .failed:
+            VStack(spacing: 10) {
+                Text(viewModel.captureState.statusMessage)
+                    .font(.subheadline).foregroundStyle(.white).multilineTextAlignment(.center)
                 Button("Try Again") { viewModel.reset() }
                     .font(.subheadline.bold())
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 8)
+                    .padding(.horizontal, 20).padding(.vertical, 8)
                     .background(.red.opacity(0.8), in: Capsule())
             }
+            .padding(.vertical, 14).padding(.horizontal, 16)
+            .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 14))
+
+        default:
+            EmptyView()
         }
-        .padding(.vertical, 14)
-        .padding(.horizontal, 16)
-        .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 14))
     }
 
     private var scanButton: some View {

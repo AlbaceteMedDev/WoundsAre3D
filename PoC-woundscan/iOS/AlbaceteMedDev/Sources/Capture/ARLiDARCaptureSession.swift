@@ -302,12 +302,15 @@ final class ARLiDARCaptureSession: NSObject, ObservableObject {
         var lastTimestamp: TimeInterval = 0
 
         for frameIndex in 1...AppConstants.Capture.frameCount {
+            // Signal frame N *before* waiting so the UI shows "capturing frame N"
+            // while the hardware is actually acquiring it, not after.
+            progress?(frameIndex)
+
             let frame = try await waitForValidFrame(after: lastTimestamp)
             lastTimestamp = frame.timestamp
             let g = estimator.update(with: frame, force: true) ?? guidance
 
             frames.append(try extractFrame(from: frame, index: frameIndex, guidance: g, label: label))
-            progress?(frameIndex)
 
             if frameIndex < AppConstants.Capture.frameCount {
                 try await Task.sleep(

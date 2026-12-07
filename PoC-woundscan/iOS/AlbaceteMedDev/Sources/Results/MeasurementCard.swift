@@ -33,13 +33,17 @@ struct MeasurementCard: View {
                 Text(value)
                     .font(.system(size: 28, weight: .bold, design: .rounded))
                     .foregroundStyle(.primary)
+                    .minimumScaleFactor(0.7)
+                    .lineLimit(1)
 
                 Text(unit)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
         }
-        .padding(16)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.background)
         .clipShape(RoundedRectangle(cornerRadius: 12))
@@ -97,6 +101,16 @@ extension MeasurementCard {
             unit: "cm²",
             icon: "circle.dashed",
             color: .purple
+        )
+    }
+
+    static func volume(_ cm3: Double) -> MeasurementCard {
+        MeasurementCard(
+            title: "Volume",
+            value: String(format: "%.2f", cm3),
+            unit: "cm³",
+            icon: "cube",
+            color: .indigo
         )
     }
 }

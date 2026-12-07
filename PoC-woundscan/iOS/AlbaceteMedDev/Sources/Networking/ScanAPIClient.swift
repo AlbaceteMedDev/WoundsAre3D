@@ -43,6 +43,9 @@ struct Measurements: Decodable {
     let bedAreaCm2: Double
     let depthMm: Double
     let periWoundAreaCm2: Double
+    /// Wound cavity volume in cm³, derived from LiDAR depth map + segmentation mask.
+    /// Optional until the COMPUTE Lambda is updated to output "volume_cm3".
+    let volumeCm3: Double?
 
     enum CodingKeys: String, CodingKey {
         case lengthMm = "length_mm"
@@ -50,6 +53,7 @@ struct Measurements: Decodable {
         case bedAreaCm2 = "bed_area_cm2"
         case depthMm = "depth_mm"
         case periWoundAreaCm2 = "peri_wound_area_cm2"
+        case volumeCm3 = "volume_cm3"
     }
 }
 
