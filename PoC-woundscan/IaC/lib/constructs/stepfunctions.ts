@@ -96,6 +96,8 @@ export class StepFunctions extends Construct {
                     'scanId.$': '$.scanId',
                     'bucket.$': '$.bucket',
                     'prefix.$': '$.prefix',
+                    // frameCount / captureMode live here: sweep captures send up to 40 frames
+                    'session.$': '$.session',
                     'retryCount.$': '$$.State.RetryCount'
                 }),
                 payloadResponseOnly: true,

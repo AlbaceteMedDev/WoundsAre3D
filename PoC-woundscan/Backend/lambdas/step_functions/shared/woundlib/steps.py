@@ -11,6 +11,7 @@ import os
 import time
 
 import numpy as np
+from PIL import Image
 
 from . import diagrams, geometry, imaging, multiview, narration, segmentation
 from .s3io import (PipelineError, get_bytes, get_json, get_npz, parse_event, processed_key,
@@ -19,6 +20,7 @@ from .s3io import (PipelineError, get_bytes, get_json, get_npz, parse_event, pro
 log = logging.getLogger(__name__)
 FRAME_COUNT = 5            # burst capture (default when the session does not say)
 MAX_FRAME_COUNT = 40       # sweep capture
+MAX_DEPTH_TO_WIDTH = 0.8   # stereo depths beyond this fraction of the wound width are rejected
 DEPTH_MIN_M, DEPTH_MAX_M = 0.05, 3.0
 MAX_WOUND_LENGTH_MM = 150.0
 
@@ -44,19 +46,45 @@ def preprocess(event):
     multi-view depth refinement in compute."""
     scan_id, bucket, prefix, state = parse_event(event)
     t0 = time.time()
-    scores, images = [], {}
     n_frames = frame_count(event)
-    for i in range(1, n_frames + 1):
+
+    def fetch(i):
+        """All files of one frame (S3 reads run in parallel: sweeps have up to 40 frames)."""
+        f = {"frame": i}
         try:
-            img = imaging.load_rgb(get_bytes(bucket, _frame_key(prefix, i, "rgb.jpg")))
+            f["rgb"] = get_bytes(bucket, _frame_key(prefix, i, "rgb.jpg"))
         except PipelineError:
+            f["missing"] = True
+            return f
+        for name, getter, key in (("intrinsics", get_json, "intrinsics.json"), ("depth", get_bytes, "depth.bin"),
+                                  ("confidence", get_bytes, "confidence.bin"), ("metadata", get_json, "metadata.json")):
+            try:
+                f[name] = getter(bucket, _frame_key(prefix, i, key))
+            except Exception as e:
+                f[name + "_error"] = str(e)[:120]
+        return f
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        files = {f["frame"]: f for f in ex.map(fetch, range(1, n_frames + 1))}
+
+    scores, sizes = [], {}
+    for i in range(1, n_frames + 1):
+        f = files[i]
+        if f.get("missing"):
             scores.append({"frame": i, "missing": True})
             continue
+        try:
+            # Sharpness is scored at 960 px: JPEG draft mode decodes straight to half
+            # size, ~4x faster than a full decode. Only the chosen frame is fully decoded.
+            im = Image.open(io.BytesIO(f["rgb"]))
+            sizes[i] = im.size
+            im.draft("RGB", (im.size[0] // 2, im.size[1] // 2))
+            sharp = imaging.sharpness(im.convert("RGB"))
         except Exception as e:
             scores.append({"frame": i, "error": f"unreadable rgb: {e}"[:120]})
             continue
-        images[i] = img
-        scores.append({"frame": i, "sharpness": round(imaging.sharpness(img), 2)})
+        scores.append({"frame": i, "sharpness": round(sharp, 2)})
     usable = [s for s in scores if "sharpness" in s]
     if not usable:
         raise PipelineError("No readable RGB frames in the capture bundle")
@@ -65,11 +93,14 @@ def preprocess(event):
     best, best_key = None, None
     for s in usable:
         i = s["frame"]
+        f = files[i]
         try:
-            K = get_json(bucket, _frame_key(prefix, i, "intrinsics.json"))
-            W, H = images[i].size
-            d, c = imaging.decode_depth(get_bytes(bucket, _frame_key(prefix, i, "depth.bin")),
-                                        get_bytes(bucket, _frame_key(prefix, i, "confidence.bin")), W, H)
+            if "intrinsics" not in f or "depth" not in f or "confidence" not in f:
+                raise PipelineError(f.get("intrinsics_error") or f.get("depth_error") or f.get("confidence_error")
+                                    or "missing depth files")
+            K = f["intrinsics"]
+            W, H = sizes[i]
+            d, c = imaging.decode_depth(f["depth"], f["confidence"], W, H)
         except Exception as e:
             s["depth_error"] = str(e)[:120]
             continue
@@ -89,7 +120,7 @@ def preprocess(event):
             best, best_key = s, key
     i = best["frame"]
     K, depth, conf = best["_data"]
-    img = images[i]
+    img = imaging.load_rgb(files[i]["rgb"])
     W, H = img.size
 
     valid = np.isfinite(depth) & (depth > DEPTH_MIN_M) & (depth < DEPTH_MAX_M)
@@ -112,9 +143,8 @@ def preprocess(event):
     meta = {}
     poses = {}
     for s in usable:
-        try:
-            md = get_json(bucket, _frame_key(prefix, s["frame"], "metadata.json"))
-        except Exception:
+        md = files[s["frame"]].get("metadata")
+        if not isinstance(md, dict):
             continue
         if s["frame"] == i:
             meta = md
@@ -349,6 +379,16 @@ def compute(event):
         m, geom, quality = geometry.measure(points, valid, wound, ring, K)
     except ValueError as e:
         raise PipelineError(f"Measurement failed: {e}")
+    if mv_info.get("used") and m["width_mm"] > 0 and m["depth_mm"] > MAX_DEPTH_TO_WIDTH * m["width_mm"]:
+        # Safety check: stereo mismatches show up as cavities deeper than the wound is
+        # wide, which the phantoms (max ~0.65) and real wounds do not have.
+        log.warning("multiview depth %.1f mm > %.1f x width %.1f mm: falling back to LiDAR",
+                    m["depth_mm"], MAX_DEPTH_TO_WIDTH, m["width_mm"])
+        mv_info = {**mv_info, "used": False, "rejectedDepthMm": m["depth_mm"],
+                   "reason": f"stereo depth {m['depth_mm']} mm is implausible for a {m['width_mm']} mm wide wound; "
+                             "kept LiDAR depth"}
+        depth_m, valid, K, points = _load_registered(state, scan_id)
+        m, geom, quality = geometry.measure(points, valid, wound, ring, K)
     for k in ("length_mm", "width_mm", "bed_area_cm2", "peri_wound_area_cm2"):
         if not m[k] > 0:
             raise PipelineError(f"Measurement {k} is zero; the wound region is too small or invalid")
