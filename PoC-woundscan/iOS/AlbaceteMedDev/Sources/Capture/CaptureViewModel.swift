@@ -63,15 +63,11 @@ final class CaptureViewModel: ObservableObject {
     @Published private(set) var guidance = CaptureGuidance()
     @Published private(set) var completedScanNumber: Int = 0
 
-    /// Operator label stored with the scan (e.g. "W5 25cm matte"). Remembered between scans
-    /// so a test series only needs the changed part edited.
-    @Published var label: String = UserDefaults.standard.string(forKey: CaptureViewModel.labelKey) ?? "" {
-        didSet { UserDefaults.standard.set(label, forKey: CaptureViewModel.labelKey) }
-    }
+    /// Operator label stored with the scan (e.g. "W5 25cm matte"). Cleared after each scan.
+    @Published var label: String = ""
 
     // MARK: Private
 
-    private static let labelKey = "scanLabel"
     private static let scanCountKey = "totalScanCount"
     private static let maxConcurrentUploads = 6
 
@@ -124,11 +120,12 @@ final class CaptureViewModel: ObservableObject {
         }
     }
 
-    /// Resets to idle so the user can scan again.
+    /// Resets to idle so the user can scan again. Label is cleared for a fresh start.
     func reset() {
         captureState = .idle
         completedScanId = nil
         completedScanNumber = 0
+        label = ""
     }
 
     // MARK: - Scan Counter
@@ -157,6 +154,11 @@ final class CaptureViewModel: ObservableObject {
                 frames = try await captureSession.captureSweep(label: scanLabel) { [weak self] p in
                     self?.captureState = .sweeping(progress: p.fraction, tooFast: p.tooFast)
                 }
+                // Ensure 100% is shown before transitioning to uploading.
+                // The sweep may exit via timeout with the last reported value below 100%,
+                // and without a yield SwiftUI would never render the final progress value.
+                captureState = .sweeping(progress: 1.0, tooFast: false)
+                try await Task.sleep(nanoseconds: 400_000_000) // 0.4 s — visible but not annoying
             case .burst:
                 captureState = .scanning(framesCaptured: 0)
                 frames = try await captureSession.captureBurst(label: scanLabel) { [weak self] count in
