@@ -83,9 +83,10 @@ final class CaptureViewModel: ObservableObject {
             .assign(to: &$guidance)
     }
 
-    /// Scan is allowed when idle and, if guidance is enforced, every live check passes.
+    /// Scan is allowed when idle and, if guidance is enforced, no blocking check fails
+    /// (distance, tracking, depth). Tilt, motion and light only warn.
     var canScan: Bool {
-        captureState.isActionable && (!AppConstants.Guidance.enforce || guidance.isReady)
+        captureState.isActionable && (!AppConstants.Guidance.enforce || guidance.canScan)
     }
 
     // MARK: - Public Actions
@@ -296,6 +297,7 @@ final class CaptureViewModel: ObservableObject {
             "frameCount": frameCount,
             "frameIntervalMs": Int(interval * 1000),
             "appVersion": DeviceInfo.appVersion,
+            "appBuild": DeviceInfo.appBuild,
             "deviceModel": DeviceInfo.model,
             "systemVersion": DeviceInfo.systemVersion,
             "guidanceEnforced": AppConstants.Guidance.enforce,

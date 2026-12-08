@@ -42,10 +42,12 @@ enum AppConstants {
         static let frameIntervalSeconds: Double = 0.5
 
         // Sweep capture. At 25 cm, 8 cm of sideways travel gives ~18 degrees of parallax.
-        /// Frame interval during the sweep (seconds).
-        static let sweepFrameIntervalSeconds: Double = 0.12
-        /// Hard cap on frames (the backend accepts up to 40).
-        static let sweepMaxFrames = 30
+        /// Frame interval during the sweep (seconds). 12 x 0.3 s spans the same 3.6 s as the
+        /// earlier 30 x 0.12 s, so the frames still cover the whole sweep.
+        static let sweepFrameIntervalSeconds: Double = 0.3
+        /// Hard cap on frames (the backend accepts up to 40 but uses at most 9 for stereo:
+        /// a reference + 8 views). 12 leaves spares for blurred frames and cuts the upload ~2.5x.
+        static let sweepMaxFrames = 12
         /// Sideways travel that completes the sweep (metres).
         static let sweepTargetMeters: Float = 0.08
         /// Minimum travel for the backend to use stereo (metres); shorter sweeps are retried.
@@ -54,7 +56,7 @@ enum AppConstants {
         static let sweepMaxSeconds: Double = 8.0
         /// Above this speed frames blur: ask the user to slow down (metres/second).
         static let sweepMaxSpeedMetersPerSecond: Float = 0.10
-        /// JPEG quality for sweep frames (30 frames x ~0.5 MB).
+        /// JPEG quality for sweep frames (12 frames x ~0.5 MB).
         static let sweepJPEGQuality: CGFloat = 0.85
 
         /// File types captured per frame (5 types × 5 frames = 25 files total)
@@ -92,9 +94,11 @@ enum AppConstants {
         /// Guidance refresh rate on screen (Hz).
         static let updateHz: Double = 10
 
-        /// When false the Scan button stays enabled outside the window (warning only), so the
-        /// distance test can still capture at 15 cm. Set true once the window is confirmed.
-        static let enforce = false
+        /// When true the Scan button is disabled outside the distance window, without depth,
+        /// or while tracking is limited (see `CaptureGuidance.blockingIssues`); tilt, motion
+        /// and light only warn. Confirmed 2026-12-08: the plate scans that measured well were
+        /// taken at 25-28 cm; a batch at 12-21 cm failed or gave unusable depth.
+        static let enforce = true
     }
 
     // MARK: - Polling

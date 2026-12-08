@@ -105,8 +105,9 @@ struct CaptureView: View {
             Text(g.message)
                 .font(.footnote.bold())
                 .foregroundStyle(g.isReady ? .green : .orange)
-            if !g.isReady && !AppConstants.Guidance.enforce && g.distanceM != nil {
-                Text("Test mode: scanning is still allowed")
+            if !g.isReady && g.distanceM != nil && (!AppConstants.Guidance.enforce || g.canScan) {
+                Text(AppConstants.Guidance.enforce ? "Scanning is allowed; fix the warning if you can"
+                                                   : "Test mode: scanning is still allowed")
                     .font(.caption2)
                     .foregroundStyle(.white.opacity(0.7))
             }

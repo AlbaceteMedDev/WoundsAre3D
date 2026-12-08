@@ -45,7 +45,8 @@ struct FrameMetadata: Encodable {
     let deviceModel: String                 // e.g. "iPhone16,2"
     let systemVersion: String
     let appVersion: String
-    let depthSource: String                 // "smoothedSceneDepth" or "sceneDepth"
+    let appBuild: String                    // CFBundleVersion, e.g. "11"
+    let depthSource: String                // "smoothedSceneDepth" or "sceneDepth"
     let depthWidth: Int
     let depthHeight: Int
     let centreDistanceM: Float?             // Median LiDAR depth in the central patch
@@ -76,6 +77,11 @@ enum DeviceInfo {
 
     static var appVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+    }
+
+    /// CFBundleVersion (the build number, e.g. "10"): tells QA which build took a scan.
+    static var appBuild: String {
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
     }
 }
 
@@ -110,6 +116,16 @@ struct CaptureGuidance: Equatable {
 
     var isReady: Bool { issues.isEmpty }
 
+    /// Issues that block the Scan button when `AppConstants.Guidance.enforce` is on.
+    /// Distance is enforced: below ~22 cm LiDAR scale breaks (every length inflates).
+    /// Tilt is NOT enforced: it is measured from straight down, so a correct, perpendicular
+    /// capture of a vertical surface (neck, arm, side of a leg) reads 70-90 degrees.
+    /// Moving and low light stay as warnings too.
+    static let blockingIssues: Set<Issue> = [.noDepth, .tracking, .tooClose, .tooFar]
+
+    /// True when no blocking issue is present (warnings may remain).
+    var canScan: Bool { !issues.contains { Self.blockingIssues.contains($0) } }
+
     /// One short instruction for the most important issue.
     var message: String {
         typealias G = AppConstants.Guidance
@@ -120,7 +136,7 @@ struct CaptureGuidance: Equatable {
         case .tracking: return "Move the phone slowly to start tracking"
         case .tooClose: return "Move further away (aim for \(range))"
         case .tooFar: return "Move closer (aim for \(range))"
-        case .tilted: return "Hold the phone flat over the wound"
+        case .tilted: return "Hold the phone square to the wound surface"
         case .moving: return "Hold still"
         case .lowLight: return "More light needed — avoid direct glare"
         }
@@ -459,6 +475,7 @@ final class ARLiDARCaptureSession: NSObject, ObservableObject {
             deviceModel: DeviceInfo.model,
             systemVersion: DeviceInfo.systemVersion,
             appVersion: DeviceInfo.appVersion,
+            appBuild: DeviceInfo.appBuild,
             depthSource: depthSource,
             depthWidth: CVPixelBufferGetWidth(depth.depthMap),
             depthHeight: CVPixelBufferGetHeight(depth.depthMap),
