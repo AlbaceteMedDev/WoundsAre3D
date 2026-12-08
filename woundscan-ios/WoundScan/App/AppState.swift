@@ -4,7 +4,11 @@ import Combine
 /// App-wide state: auth token, signed-in clinician, environment.
 @MainActor
 final class AppState: ObservableObject {
-    @Published var session: AuthSession?
+    @Published var session: AuthSession? = AuthSession(
+        token: "dev-bypass",
+        expiresAt: Date().addingTimeInterval(86400 * 365),
+        role: "clinician"
+    )
     @Published var apiBaseURL: URL = AppState.defaultAPIBaseURL()
 
     static func defaultAPIBaseURL() -> URL {

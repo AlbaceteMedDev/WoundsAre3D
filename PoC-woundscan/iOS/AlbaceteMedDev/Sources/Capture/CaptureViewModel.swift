@@ -4,6 +4,7 @@
 // State machine for the capture screen.
 // States: idle → scanning → uploading → processing → done / failed
 
+import Combine
 import Foundation
 import SwiftUI
 
@@ -11,7 +12,8 @@ import SwiftUI
 
 enum CaptureState: Equatable {
     case idle
-    case scanning(framesCaptured: Int)   // 0-5 frames captured
+    case scanning(framesCaptured: Int)   // 0-5 frames captured (burst mode)
+    case sweeping(progress: Double, tooFast: Bool)   // sweep mode: fraction of the target travel
     case uploading(progress: Double)     // 0.0 - 1.0
     case processing                      // Waiting for pipeline to complete
     case done(scanId: String)            // Ready to show results
@@ -24,9 +26,18 @@ enum CaptureState: Equatable {
     var statusMessage: String {
         switch self {
         case .idle:
-            return "Position the camera over the wound and tap Scan."
+            if AppConstants.Capture.mode == .sweep {
+                let cm = Int(AppConstants.Capture.sweepTargetMeters * 100)
+                return "Centre the wound in the circle and tap Scan, then slowly slide the phone about \(cm) cm sideways, keeping the wound in the circle."
+            }
+            return "Centre the wound in the circle and tap Scan."
         case .scanning(let count):
-            return "Capturing frame \(count + 1) of \(AppConstants.Capture.frameCount)…"
+            return "Hold still — capturing frame \(max(1, count)) of \(AppConstants.Capture.frameCount)…"
+        case .sweeping(let progress, let tooFast):
+            if tooFast { return "Slower — slide the phone smoothly" }
+            return progress < 0.05
+                ? "Now slide the phone slowly sideways ↔"
+                : "Keep sliding, wound in the circle… \(Int(progress * 100))%"
         case .uploading(let progress):
             let pct = Int(progress * 100)
             return "Uploading… \(pct)%"
@@ -35,7 +46,7 @@ enum CaptureState: Equatable {
         case .done:
             return "Scan complete."
         case .failed(let message):
-            return "Error: \(message)"
+            return "Scan failed: \(message)"
         }
     }
 }
@@ -49,60 +60,129 @@ final class CaptureViewModel: ObservableObject {
 
     @Published private(set) var captureState: CaptureState = .idle
     @Published private(set) var completedScanId: String?
+    @Published private(set) var guidance = CaptureGuidance()
+    @Published private(set) var completedScanNumber: Int = 0
+
+    /// Operator label stored with the scan (e.g. "W5 25cm matte"). Cleared after each scan.
+    @Published var label: String = ""
+
+    // MARK: Private
+
+    private static let scanCountKey = "totalScanCount"
+    private static let maxConcurrentUploads = 6
 
     // MARK: Dependencies
 
     let captureSession = ARLiDARCaptureSession()
     private let apiClient = ScanAPIClient()
+    private var cancellables = Set<AnyCancellable>()
+
+    init() {
+        captureSession.$guidance
+            .receive(on: DispatchQueue.main)
+            .assign(to: &$guidance)
+    }
+
+    /// Scan is allowed when idle and, if guidance is enforced, no blocking check fails
+    /// (distance, tracking, depth). Tilt, motion and light only warn.
+    var canScan: Bool {
+        captureState.isActionable && (!AppConstants.Guidance.enforce || guidance.canScan)
+    }
 
     // MARK: - Public Actions
 
-    /// Starts the ARKit session.
+    /// Starts the ARKit session and observes any session-level errors.
     func startSession() {
+        // Forward any session error (e.g. LiDAR not supported) to captureState
+        // so the user sees a clear message instead of a silent black screen.
+        captureSession.$error
+            .compactMap { $0 }
+            .sink { [weak self] error in
+                guard let self, case .idle = self.captureState else { return }
+                self.captureState = .failed(error.localizedDescription)
+            }
+            .store(in: &cancellables)
+
         captureSession.start()
     }
 
     /// Stops the ARKit session.
     func stopSession() {
         captureSession.stop()
+        cancellables.removeAll()
     }
 
     /// Main scan action: capture → upload → poll until complete.
     func startScan() {
-        guard captureState.isActionable else { return }
+        guard canScan else { return }
 
         Task {
             await runScanPipeline()
         }
     }
 
-    /// Resets to idle so the user can scan again.
+    /// Resets to idle so the user can scan again. Label is cleared for a fresh start.
     func reset() {
         captureState = .idle
         completedScanId = nil
+        completedScanNumber = 0
+        label = ""
+    }
+
+    // MARK: - Scan Counter
+
+    /// Increments and persists the global scan count, returning the new number.
+    private static func nextScanNumber() -> Int {
+        let next = UserDefaults.standard.integer(forKey: scanCountKey) + 1
+        UserDefaults.standard.set(next, forKey: scanCountKey)
+        return next
     }
 
     // MARK: - Private Pipeline
 
     private func runScanPipeline() async {
-        do {
-            // Step 1 — Burst capture 5 LiDAR frames
-            captureState = .scanning(framesCaptured: 0)
-            let frames = try await captureFrames()
+        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scanLabel: String? = trimmedLabel.isEmpty ? nil : trimmedLabel
+        let guidanceAtPress = guidance
 
-            // Step 2 — Create scan on backend, get presigned URLs
+        do {
+            // Step 1 — Capture: a sideways sweep (multi-view depth) or a burst of 5 frames
+            let mode = AppConstants.Capture.mode
+            let frames: [CapturedFrame]
+            switch mode {
+            case .sweep:
+                captureState = .sweeping(progress: 0, tooFast: false)
+                frames = try await captureSession.captureSweep(label: scanLabel) { [weak self] p in
+                    self?.captureState = .sweeping(progress: p.fraction, tooFast: p.tooFast)
+                }
+                // Ensure 100% is shown before transitioning to uploading.
+                // The sweep may exit via timeout with the last reported value below 100%,
+                // and without a yield SwiftUI would never render the final progress value.
+                captureState = .sweeping(progress: 1.0, tooFast: false)
+                try await Task.sleep(nanoseconds: 400_000_000) // 0.4 s — visible but not annoying
+            case .burst:
+                captureState = .scanning(framesCaptured: 0)
+                frames = try await captureSession.captureBurst(label: scanLabel) { [weak self] count in
+                    self?.captureState = .scanning(framesCaptured: count)
+                }
+            }
+
+            // Step 2 — Create scan on backend, get presigned URLs (5 per frame)
             captureState = .uploading(progress: 0.0)
-            let sessionPayload = buildSessionPayload()
+            let sessionPayload = buildSessionPayload(label: scanLabel, guidance: guidanceAtPress,
+                                                     mode: mode, frameCount: frames.count)
             let scanResponse = try await apiClient.createScan(sessionPayload: sessionPayload)
 
             // Step 3 — Upload all 25 files via presigned PUT URLs
-            try await uploadFrames(frames, uploadUrls: scanResponse.uploadUrls, scanId: scanResponse.scanId)
+            try await uploadFrames(frames, uploadUrls: scanResponse.uploadUrls)
 
             // Step 4 — Poll status until COMPLETE or FAILED
             captureState = .processing
             try await pollUntilComplete(scanId: scanResponse.scanId)
 
             // Step 5 — Done
+            let scanNumber = Self.nextScanNumber()
+            completedScanNumber = scanNumber
             completedScanId = scanResponse.scanId
             captureState = .done(scanId: scanResponse.scanId)
 
@@ -111,71 +191,44 @@ final class CaptureViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Capture
+    // MARK: - Upload
 
-    private func captureFrames() async throws -> [CapturedFrame] {
-        var frames: [CapturedFrame] = []
+    private struct UploadJob: Sendable {
+        let filename: String
+        let data: Data
+        let contentType: String
+        let url: URL
+    }
 
-        // Capture frames one at a time, updating state for each
-        for frameIndex in 1...AppConstants.Capture.frameCount {
-            captureState = .scanning(framesCaptured: frameIndex - 1)
-
-            // Wait for the next valid LiDAR frame from the session
-            let frame = try await waitForValidFrame(index: frameIndex)
-            frames.append(frame)
-
-            if frameIndex < AppConstants.Capture.frameCount {
-                try await Task.sleep(
-                    nanoseconds: UInt64(AppConstants.Capture.frameIntervalSeconds * 1_000_000_000)
-                )
+    /// Uploads every file, a few at a time, updating progress as each one finishes.
+    private func uploadFrames(_ frames: [CapturedFrame], uploadUrls: [String: String]) async throws {
+        var jobs: [UploadJob] = []
+        for frame in frames {
+            for (filename, data, contentType) in try buildUploadFiles(for: frame) {
+                guard let urlString = uploadUrls[filename], let url = URL(string: urlString) else {
+                    throw ScanAPIError.uploadFailed(filename)
+                }
+                jobs.append(UploadJob(filename: filename, data: data, contentType: contentType, url: url))
             }
         }
 
-        captureState = .scanning(framesCaptured: AppConstants.Capture.frameCount)
-        return frames
-    }
+        let client = apiClient
+        let total = jobs.count
+        var finished = 0
+        var pending = jobs.makeIterator()
 
-    private func waitForValidFrame(index: Int) async throws -> CapturedFrame {
-        // Delegate to the ARKit session for the actual frame grab
-        let burst = try await captureSession.captureBurst()
-        guard let frame = burst.first else {
-            throw CaptureError.noDepthDataAvailable
-        }
-        // Return a re-indexed frame
-        return CapturedFrame(
-            index: index,
-            rgbImage: frame.rgbImage,
-            depthData: frame.depthData,
-            confidenceData: frame.confidenceData,
-            intrinsics: frame.intrinsics,
-            metadata: frame.metadata
-        )
-    }
-
-    // MARK: - Upload
-
-    private func uploadFrames(
-        _ frames: [CapturedFrame],
-        uploadUrls: [String: String],
-        scanId: String
-    ) async throws {
-        let totalFiles = AppConstants.Capture.totalFileCount
-        var uploadedCount = 0
-
-        for frame in frames {
-            let files = try buildUploadFiles(for: frame)
-
-            for (filename, data, contentType) in files {
-                guard let urlString = uploadUrls[filename],
-                      let url = URL(string: urlString) else {
-                    throw ScanAPIError.uploadFailed(filename)
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0..<min(Self.maxConcurrentUploads, total) {
+                if let job = pending.next() {
+                    group.addTask { try await client.uploadFile(data: job.data, to: job.url, contentType: job.contentType) }
                 }
-
-                try await apiClient.uploadFile(data: data, to: url, contentType: contentType)
-                uploadedCount += 1
-
-                let progress = Double(uploadedCount) / Double(totalFiles)
-                captureState = .uploading(progress: progress)
+            }
+            while try await group.next() != nil {
+                finished += 1
+                captureState = .uploading(progress: Double(finished) / Double(total))
+                if let job = pending.next() {
+                    group.addTask { try await client.uploadFile(data: job.data, to: job.url, contentType: job.contentType) }
+                }
             }
         }
     }
@@ -185,10 +238,8 @@ final class CaptureViewModel: ObservableObject {
         var files: [(String, Data, String)] = []
         let i = frame.index
 
-        // RGB JPEG
-        if let jpegData = frame.rgbImage.jpegData(compressionQuality: 0.92) {
-            files.append(("frame_\(i)_rgb.jpg", jpegData, "image/jpeg"))
-        }
+        // RGB JPEG (encoded at capture time)
+        files.append(("frame_\(i)_rgb.jpg", frame.rgbJPEG, "image/jpeg"))
 
         // Depth binary
         files.append(("frame_\(i)_depth.bin", frame.depthData, "application/octet-stream"))
@@ -217,7 +268,7 @@ final class CaptureViewModel: ObservableObject {
             case .complete:
                 return
             case .failed:
-                throw PipelineError.processingFailed
+                throw PipelineError.processingFailed(reason: statusResponse.error)
             case .uploading, .processing:
                 // Still running — wait and retry
                 if attempt < AppConstants.Polling.maxAttempts - 1 {
@@ -232,26 +283,45 @@ final class CaptureViewModel: ObservableObject {
 
     // MARK: - Session Payload
 
-    private func buildSessionPayload() -> [String: Any] {
+    /// Stored as-is in DynamoDB by POST /scans, so only strings, integers and booleans
+    /// (DynamoDB rejects JSON floats there). Full numeric detail is in each frame's metadata.json.
+    /// `frameCount` tells POST /scans how many frames to issue upload URLs for (5 files each).
+    private func buildSessionPayload(label: String?, guidance: CaptureGuidance,
+                                     mode: AppConstants.Capture.Mode, frameCount: Int) -> [String: Any] {
         let formatter = ISO8601DateFormatter()
-        return [
+        let interval = mode == .sweep ? AppConstants.Capture.sweepFrameIntervalSeconds
+                                      : AppConstants.Capture.frameIntervalSeconds
+        var payload: [String: Any] = [
             "capturedAt": formatter.string(from: Date()),
-            "frameCount": AppConstants.Capture.frameCount,
-            "frameIntervalMs": Int(AppConstants.Capture.frameIntervalSeconds * 1000),
-            "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+            "captureMode": mode.rawValue,
+            "frameCount": frameCount,
+            "frameIntervalMs": Int(interval * 1000),
+            "appVersion": DeviceInfo.appVersion,
+            "appBuild": DeviceInfo.appBuild,
+            "deviceModel": DeviceInfo.model,
+            "systemVersion": DeviceInfo.systemVersion,
+            "guidanceEnforced": AppConstants.Guidance.enforce,
+            "captureGuidance": guidance.summary
         ]
+        if let label {
+            payload["label"] = label
+        }
+        return payload
     }
 }
 
 // MARK: - Pipeline Errors
 
 enum PipelineError: LocalizedError {
-    case processingFailed
+    case processingFailed(reason: String?)
     case timeout
 
     var errorDescription: String? {
         switch self {
-        case .processingFailed:
+        case .processingFailed(let reason):
+            if let reason, !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return reason
+            }
             return "Scan processing failed on the server."
         case .timeout:
             return "Processing is taking longer than expected. Please try again."

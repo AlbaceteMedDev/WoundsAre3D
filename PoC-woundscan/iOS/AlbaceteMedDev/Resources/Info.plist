@@ -7,10 +7,11 @@
     <string>This app uses the camera and LiDAR scanner to capture wound measurements.</string>
 
     <!-- Required ARKit capability declaration -->
+    <!-- Note: lidar-depth-sensor removed from required capabilities per App Store policy. -->
+    <!-- LiDAR availability is checked at runtime via ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) -->
     <key>UIRequiredDeviceCapabilities</key>
     <array>
         <string>arkit</string>
-        <string>lidar-depth-sensor</string>
     </array>
 
     <!-- Minimum iOS version -->
@@ -31,7 +32,7 @@
     <string>1.0</string>
 
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>11</string>
 
     <key>CFBundleExecutable</key>
     <string>$(EXECUTABLE_NAME)</string>
@@ -55,6 +56,10 @@
             </dict>
         </dict>
     </dict>
+
+    <!-- Restrict app to iPhone only, explicitly excluding visionOS (family 7) -->
+    <key>LSRequiresIPhoneOS</key>
+    <true/>
 
     <!-- Lock to portrait only for consistent wound capture orientation -->
     <key>UISupportedInterfaceOrientations</key>

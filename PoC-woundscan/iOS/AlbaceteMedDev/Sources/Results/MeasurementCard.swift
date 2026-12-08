@@ -12,6 +12,7 @@ struct MeasurementCard: View {
     let unit: String
     let icon: String
     let color: Color
+    var note: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -33,13 +34,24 @@ struct MeasurementCard: View {
                 Text(value)
                     .font(.system(size: 28, weight: .bold, design: .rounded))
                     .foregroundStyle(.primary)
+                    .minimumScaleFactor(0.7)
+                    .lineLimit(1)
 
                 Text(unit)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            if let note {
+                Label(note, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(16)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.background)
         .clipShape(RoundedRectangle(cornerRadius: 12))
@@ -99,6 +111,18 @@ extension MeasurementCard {
             color: .purple
         )
     }
+
+    /// LiDAR-only volume: always shown as an estimate; flagged when confidence is low.
+    static func volume(_ ml: Double, confidence: String?) -> MeasurementCard {
+        MeasurementCard(
+            title: "Est. Volume",
+            value: "≈ " + String(format: "%.2f", ml),
+            unit: "ml",
+            icon: "drop.fill",
+            color: .indigo,
+            note: confidence == "low" ? "Low confidence – likely underestimated" : nil
+        )
+    }
 }
 
 // MARK: - Preview
@@ -109,6 +133,8 @@ extension MeasurementCard {
         MeasurementCard.width(28.7)
         MeasurementCard.bedArea(9.84)
         MeasurementCard.depth(6.2)
+        MeasurementCard.periWoundArea(31.42)
+        MeasurementCard.volume(0.32, confidence: "low")
     }
     .padding()
     .background(Color(.systemGroupedBackground))
