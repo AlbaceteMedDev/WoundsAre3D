@@ -2,7 +2,7 @@
 
 > **Last updated:** 2026-12-14 · **Environment:** `poc` · **AWS account:** `962524581373` · **Region:** `us-east-1`
 >
-> This document describes the solution **as implemented in this repository** (`PoC-woundscan/`): an iOS LiDAR capture app, a serverless AWS backend (CDK, Python 3.13) and a measurement pipeline that turns a 5-frame LiDAR burst into wound measurements, two diagrams and a plain-language summary.
+> This document describes the solution **as implemented in this repository** (`PoC-woundscan/`): an iOS LiDAR capture app, a serverless AWS backend (CDK, Python 3.13) and a measurement pipeline that turns a LiDAR capture (a sideways sweep of up to 12 frames, or a 5-frame burst) into wound measurements, two diagrams and a plain-language summary.
 > Resource names, limits and thresholds below are taken from the source code and CDK configuration (`IaC/lib/config/poc.ts`). 
 
 ## Table of Contents
@@ -89,14 +89,25 @@ flowchart LR
 
 | Component | Technology | Purpose |
 |-----------|------------|---------|
-| App | SwiftUI, iOS 16.0+, portrait only, display name `WoundScan-PoC`, bundle id `com.albacete.woundscan` | Full-screen camera capture view; results are presented as a full-screen cover with a close button |
-| LiDAR capture | ARKit `ARWorldTrackingConfiguration` with `.sceneDepth` and `.smoothedSceneDepth` | Captures RGB, depth map, confidence map and intrinsics. Prefers the 1920-px-wide video format |
-| Device requirement | `UIRequiredDeviceCapabilities`: `arkit`, `lidar-depth-sensor` | LiDAR-equipped devices only (the app's own error text says iPhone 12 Pro or later) |
-| Networking | `ScanAPIClient` (`URLSession`, 120 s request / 300 s resource timeout) | Calls the three API routes and PUTs files to presigned URLs. ATS exception for `amazonaws.com` only |
-| Results | `ResultsView` | Shows five measurement cards (length, width, bed area, depth, peri-wound area), the SVG top view (rendered in a `WKWebView` and scaled to fit), the PNG cross-section, the narration and a "not a clinical assessment" disclaimer. On failure it shows the error and a "Go Back" button |
+| App | SwiftUI, iOS 16.0+, iPhone only, portrait only, display name `WoundScan-PoC`, bundle id `com.albacete.woundscan`, version 1.0 build 11 | Full-screen camera capture view with a centre reticle; results are presented as a full-screen cover with a close button |
+| LiDAR capture | ARKit `ARWorldTrackingConfiguration` with `.sceneDepth` and `.smoothedSceneDepth` | Captures RGB, depth map, confidence map, intrinsics and the ARKit camera pose of every frame. Prefers the 1920-px-wide video format. `AppConstants.Capture.mode` selects `sweep` (the current setting) or `burst` |
+| Capture guidance | `CaptureGuidance`, `GuidanceEstimator`, `AppConstants.Guidance` | Live checks at 10 Hz: distance, tilt, steadiness, tracking state and ambient light. The Scan button is disabled unless depth is available, tracking is normal and the distance is 25-40 cm (`Guidance.enforce = true`); tilt (over 20 degrees from straight down), motion and low light (below 300 lm) only warn |
+| Operator label | `CaptureViewModel.label` | Optional free-text label (for example `W5 25cm matte`) stored in the session and in every frame's metadata; cleared after each scan |
+| Device requirement | `UIRequiredDeviceCapabilities`: `arkit` only (`lidar-depth-sensor` was removed for App Store policy); `LSRequiresIPhoneOS`; `SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO` | LiDAR is checked at runtime (`supportsFrameSemantics(.sceneDepth)`); without it the app shows an error ("iPhone 12 Pro or later") |
+| Networking | `ScanAPIClient` (`URLSession`, 120 s request / 300 s resource timeout) | Calls the three API routes and PUTs files to presigned URLs, up to 6 uploads in parallel. ATS exception for `amazonaws.com` only. Decodes `error` and `failedStep` from `/status` and shows the server's reason when a scan fails |
+| Results | `ResultsView` | Shows six measurement cards (length, width, bed area, depth, peri-wound area and, when the scan has one, an estimated volume shown as "≈ x.xx ml" with a warning "Low confidence – likely underestimated" when `volume_estimate.confidence` is `low`), the SVG top view (rendered in a `WKWebView` and scaled to fit), the PNG cross-section, the narration and a "not a clinical assessment" disclaimer. The header shows a local scan counter (`Scan #N`, kept in `UserDefaults`). On failure it shows the error and a "Go Back" button |
 | Polling | `AppConstants.Polling` | Polls `/status` every 3 s, up to 60 attempts (3 minutes, sized to cover the SageMaker cold start) |
 
-The iOS app captures a **burst of 5 frames x 5 files = 25 files** per scan (see [Data Model](#data-model) for formats). The backend also accepts **sweep captures** of up to 40 frames (see [Multi-view depth refinement](#multi-view-depth-refinement)), but the current app does not produce them: it neither announces a frame count above 5 nor sends camera poses. RGB frames are JPEG (quality 0.92); depth is the raw ARKit float32 buffer; confidence is the raw uint8 buffer.
+The app has two capture modes, selected at build time by `AppConstants.Capture.mode` (currently **`sweep`**). Each frame is 5 files (see [Data Model](#data-model) for formats). RGB is JPEG, depth is the raw ARKit float32 buffer and confidence is the raw uint8 buffer.
+
+| Mode | How it works | Frames / files |
+|------|--------------|----------------|
+| `sweep` (current) | After tapping Scan, the user slides the phone about 8 cm sideways while keeping the wound in the circle. A frame is taken every 0.3 s until the camera has travelled 8 cm, 12 frames are taken, or 8 s pass. A progress bar shows the travel, turns red and asks the user to slow down above 0.10 m/s. If the camera moved less than 4 cm the capture fails with a message asking to repeat it. JPEG quality 0.85; the raw per-frame depth (`sceneDepth`) is preferred because smoothed depth blends frames taken from different positions | Up to 12 frames, so up to 60 files; `session.frameCount` announces the real count |
+| `burst` | The original capture: 5 frames 0.5 s apart while the phone is held still. JPEG quality 0.92; temporally smoothed depth (`smoothedSceneDepth`) is preferred | 5 frames, 25 files |
+
+Every frame's `metadata.json` carries the ARKit `cameraTransform` (16 floats, column-major), which the backend uses for multi-view depth refinement, plus QA fields: capture mode, label, device model, iOS version, app version and build, depth source and size, centre distance, tilt, speed, tracking state, ambient light, exposure and the guidance issues present at capture. The backend ignores keys it does not use.
+
+> **Sweep length history.** Earlier builds of the app captured up to **30 frames** at 0.12 s intervals. From build 11 the sweep takes up to 12 frames at 0.3 s intervals, which spans the same ~3.6 s and cuts the upload about 2.5x; the backend uses at most 9 frames for stereo. Scans captured with earlier builds therefore contain up to 150 files; `session.appBuild` (and each frame's metadata) identifies the build that took them.
 
 ### API Layer
 
@@ -112,7 +123,7 @@ Base URL: `https://7vo1pzlg1f.execute-api.us-east-1.amazonaws.com`. The URL is n
 
 | Method | Path | Lambda | Purpose |
 |--------|------|--------|---------|
-| POST | `/scans` | `ApiHandlerLambda` | Create a scan record and return 5 presigned upload URLs per frame (25 for the default 5-frame burst) |
+| POST | `/scans` | `ApiHandlerLambda` | Create a scan record and return 5 presigned upload URLs per frame (25 for a 5-frame burst, 60 for the app's 12-frame sweep) |
 | GET | `/scans/{scanId}/status` | `ApiHandlerLambda` | Return the scan status (with the failure reason and failed step when `FAILED`) |
 | GET | `/scans/{scanId}/results` | `ApiHandlerLambda` | Return measurements, diagram URLs and narration (status `COMPLETE` only) |
 
@@ -375,18 +386,18 @@ Per the comment in `bedrock.ts` (2026-11-11), v2 was measured on 25 factual narr
 ### Upload Flow
 
 ```
-1. iOS captures 5 frames (RGB + depth + confidence + intrinsics + metadata). Sweep captures (not produced by the current app) send `session.frameCount` frames, up to 40, with a `cameraTransform` in each frame's metadata
+1. iOS captures a sweep of up to 12 frames (or a 5-frame burst), each with RGB + depth + confidence + intrinsics + metadata (including `cameraTransform`). The session sent to POST /scans carries `frameCount`, `captureMode`, `frameIntervalMs`, app and device info, `guidanceEnforced`, `captureGuidance` (strings only, because DynamoDB rejects floats) and the optional `label`
 2. POST /scans (session JSON) -> ApiHandlerLambda
      - creates DynamoDB item { id: <uuid4>, status: "UPLOADING", session: <body> }
      - clamps session.frameCount to 1-40 (5 when absent or invalid) and writes it back into the stored session
      - generates 5 presigned PUT URLs per frame (25 for a burst; SigV4, 3600 s)
      - returns { scanId, uploadUrls }
-3. iOS PUTs each file to its presigned URL (sequentially, no Content-Type header)
-     -> s3://<assets>/scans/{scanId}/frames/frame_{1..5}_{rgb.jpg|depth.bin|confidence.bin|intrinsics.json|metadata.json}
+3. iOS PUTs each file to its presigned URL (up to 6 in parallel, no Content-Type header)
+     -> s3://<assets>/scans/{scanId}/frames/frame_{1..frameCount}_{rgb.jpg|depth.bin|confidence.bin|intrinsics.json|metadata.json}
 4. Each ObjectCreated event (prefix scans/) -> SQS -> UploadCoordinatorLambda:
      - scanId = second path segment of the key
      - if scan.status != UPLOADING -> ignore (already claimed)
-     - count objects under scans/{scanId}/frames/ ; if < 5 x session.frameCount (25 for a burst) -> return
+     - count objects under scans/{scanId}/frames/ ; if < 5 x session.frameCount (25 for a burst, 60 for the app's sweep) -> return
      - conditional UpdateItem  UPLOADING -> PROCESSING   (ConditionExpression status = :old)
          -> only one of the parallel invocations wins
      - StartExecution (name "scan-{scanId}", input { scanId, bucket, prefix, session })
@@ -591,11 +602,11 @@ Partition key `id` (string, the `scanId`). `status` is an ordinary attribute, no
 ```
 Assets bucket (wound-scan-poc-assets-<account>-us-east-1-an)
 ├── scans/{scanId}/frames/
-│     frame_{1..5}_rgb.jpg            JPEG, RGB, sensor (landscape) orientation
-│     frame_{1..5}_depth.bin          float32 little-endian, metres, row-major (256x192 or 256x144)
-│     frame_{1..5}_confidence.bin     uint8, same grid, ARKit confidence 0-2
-│     frame_{1..5}_intrinsics.json    { fx, fy, cx, cy, width, height }  (full-resolution RGB)
-│     frame_{1..5}_metadata.json      { frameIndex, timestamp, capturedAt, deviceOrientation }
+│     frame_{1..N}_rgb.jpg            JPEG, RGB, sensor (landscape) orientation
+│     frame_{1..N}_depth.bin          float32 little-endian, metres, row-major (256x192 or 256x144)
+│     frame_{1..N}_confidence.bin     uint8, same grid, ARKit confidence 0-2
+│     frame_{1..N}_intrinsics.json    { fx, fy, cx, cy, width, height }  (full-resolution RGB)
+│     frame_{1..N}_metadata.json      { frameIndex, timestamp, capturedAt, deviceOrientation, cameraTransform, + QA fields }   (N = session.frameCount: 5 for a burst, up to 12 from the app's sweep, up to 40 accepted)
 └── processed/{scanId}/
       measurements.json  diagram_top.svg  diagram_cross.png  narration.txt   (measurements.json now includes volume)
 
@@ -622,7 +633,7 @@ Depth pixel `(u, v)` maps to RGB pixel `((u + 0.5) * W / w - 0.5, (v + 0.5) * H 
 | `meta.periWoundRingMm` | number | 20.0 |
 | `meta.quality` | object | `plane_source`, `plane_points`, `plane_rmse_mm`, `max_recess_mm`, `mean_recess_mm`, `max_raise_mm`, `perimeter_mm`, `ring_coverage`, `camera_distance_mm`, `wound_valid_fraction`, `wound_pixels`, `depthSource` (`lidar` or `multiview`), `multiview` (`used`, `reason` when not used, and when used: `frames`, `baselinesMm`, `viewScales`, `woundConfidentFraction`, `ringConfidentFraction`, `woundCorrectionMedianMm`, `woundCorrectionP95Mm`, `seconds`) |
 
-The API returns this object unchanged under `measurements`. The iOS app decodes the five original measurement fields and ignores the rest, including `volume_ml` and `volume_estimate`.
+The API returns this object unchanged under `measurements`. The iOS app decodes the five original fields plus the optional `volume_ml` and `volume_estimate` (`isEstimate`, `confidence`, `reasons`); scans processed before the volume field existed have no volume and the app then shows five cards.
 
 ---
 
@@ -782,7 +793,7 @@ Lambda memory and timeouts are listed under [Compute](#compute-lambda-functions)
 
 **Decision**: `POST /scans` clamps `session.frameCount` to 1-40 and stores it; the same value drives the number of presigned URLs, the coordinator's expected file count and the number of frames PREPROCESS reads.
 
-**Rationale**: Sweeps need many more frames than the 5-frame burst. A single server-side value keeps the three components consistent and bounds the work a client can request.
+**Rationale**: Sweeps need more frames than the 5-frame burst (the app sends up to 12; the backend uses at most 9 of them for stereo, a reference plus 8 views, and the rest are spares for blurred frames). A single server-side value keeps the three components consistent and bounds the work a client can request.
 
 ---
 
@@ -836,6 +847,8 @@ PoC-woundscan/
     └── AlbaceteMedDev/
         ├── Resources/{Info.plist,Assets.xcassets}   # app icon
         └── Sources/{App,Capture,Networking,Results,Views,Constants}/
+              # Capture/: ARLiDARCaptureSession (burst + sweep, guidance), CaptureViewModel, CaptureView
+              # Constants/AppConstants.swift: API, Capture (mode, sweep thresholds), Guidance, Polling
 ```
 
 ### Key CDK Resources by Stack
@@ -1048,7 +1061,7 @@ aws stepfunctions get-execution-history --max-results 50 --reverse-order \
 # Live logs for a step
 aws logs tail /aws/lambda/segmentlambda-poc --follow
 
-# Files received for a scan (expect 5 per frame: 25 for a burst)
+# Files received for a scan (expect 5 per frame: 25 for a burst, 60 for the app's 12-frame sweep)
 aws s3 ls s3://wound-scan-poc-assets-962524581373-us-east-1-an/scans/$SCAN_ID/frames/
 
 # Dead-letter queue depth
@@ -1070,7 +1083,7 @@ aws stepfunctions start-execution \
 ### iOS App
 
 1. Open `iOS/AlbaceteMedDev.xcodeproj` in Xcode. The project is configured with bundle id `com.albacete.woundscan`, display name `WoundScan-PoC` and a specific development team; select your own signing team if you are not a member of it.
-2. Set `AppConstants.API.baseURL` in `Sources/Constants/AppConstants.swift` if the API URL differs from the default.
+2. Check `AppConstants.Capture.mode` (`.sweep` by default) and `AppConstants.Guidance` (distance window 25-40 cm, `enforce = true`). Set `AppConstants.API.baseURL` in `Sources/Constants/AppConstants.swift` if the API URL differs from the default.
 3. Keep `AppConstants.Debug.previewScanId` at `nil`. A non-nil value jumps straight to the results of that scan, and the results screen then always shows it instead of the scan just captured.
 4. Run on a LiDAR device; grant camera access when prompted.
 
@@ -1127,7 +1140,7 @@ The script performs `POST /scans`, uploads the files, polls `/status` every 5 s 
 | `cdk deploy` fails with `SAM model artifact not found` | `model.tar.gz` not built | Run `python3 Backend/sagemaker/sam/build_model.py` |
 | `Environment must be specified` | Missing context | Add `-c environment=poc` |
 | Layer bundling error | No local `python3`/`pip`, no network, no Docker | Install them or set `PYTHON`; otherwise start Docker |
-| Scan stays `UPLOADING` | Fewer than 5 x `frameCount` files uploaded (25 for a burst), presigned URLs older than 1 h, or S3 events not reaching SQS | `aws s3 ls` the frames prefix; check coordinator logs and DLQ |
+| Scan stays `UPLOADING` | Fewer than 5 x `frameCount` files uploaded (25 for a burst, 60 for the app's sweep), presigned URLs older than 1 h, or S3 events not reaching SQS | `aws s3 ls` the frames prefix; check coordinator logs and DLQ |
 | `FAILED`: `No readable RGB frames in the capture bundle` | Frames missing or corrupt | Inspect uploaded `frame_*_rgb.jpg` |
 | `FAILED`: `No frame has usable LiDAR depth in the centre of the image` | Under 30 % valid depth in the image centre (too close, under 5 cm, too far, over 3 m, or reflective/dark surface) | Rescan with the wound centred and the device within the valid depth range (0.05-3.0 m) |
 | `FAILED`: `Segmentation failed: no wound region found at the image centre (...)` | SAM returned nothing plausible and the fallback was refused | Centre the wound; check the SAM error in `segment.json` |
@@ -1190,7 +1203,7 @@ This is a proof of concept. The items below describe the implemented behaviour; 
 | 17 | **No automated test covers the locator, the second SAM pass, the containing-mask growth rule or the segmentation quality gates.** The offline suite uses synthetic phantoms with no surrounding plate and a fake SAM, so SEGMENT takes the centre-prompt path; that logic is verified only by replaying real scans (`replay_local.py`). The synthetic sweep test does exercise multi-view stereo, but only on synthetic data. |
 | 18 | Scale depends on LiDAR depth. The repository includes `fiducial_scale_check.py` because LiDAR scale error inflates every length and width (areas by its square), but it works only on phantom plates with fiducial dots and **no correction is applied in the pipeline**; real wounds carry no fiducials. |
 | 19 | SAM ViT-B is a general-purpose model, not trained on wounds. Accuracy is validated only on three synthetic phantoms (length/width 1.0 mm, depth 0.5 mm, areas 5 %) and on photo demos measured in pixels. **There is no clinical validation**, and the output is labelled informational, not a diagnosis. |
-| 20 | Only the single best frame is segmented and measured. Burst captures (what the iOS app sends) use the other frames only for frame selection, so depth is LiDAR-only at ARKit resolution (256x192) and small depths are noisy. Sweep captures additionally use the other frames for multi-view depth refinement (see [Volume and multi-view depth](#volume-and-multi-view-depth)). |
+| 20 | Only the single best frame is segmented and measured. Burst captures use the other frames only for frame selection, so depth is LiDAR-only at ARKit resolution (256x192) and small depths are noisy. Sweep captures (the app's current mode) additionally use the other frames for multi-view depth refinement (see [Volume and multi-view depth](#volume-and-multi-view-depth)). |
 | 21 | The reference plane assumes locally flat skin. Strongly curved surfaces (heel, limb, joint) bias length, area and depth. Depth is the 99th-percentile recess, which depends on the plane fit. |
 | 22 | The peri-wound ring can be clipped by the frame edge or by invalid depth. `quality.ring_coverage` records this, but the iOS app does not show it. |
 | 23 | Depth is valid only between 0.05 m and 3.0 m, and at least 30 % of the image centre must have valid depth. |
@@ -1219,9 +1232,9 @@ This is a proof of concept. The items below describe the implemented behaviour; 
 | # | Limitation |
 |---|------------|
 | 33 | The app polls for 3 minutes (60 attempts x 3 s), enough for a SageMaker cold start but shorter than the 900 s the workflow may take in the worst case (retries plus cold start). The app can then report a timeout although the scan later completes, and the results screen polls with the same limit. |
-| 34 | The capture view model calls the 5-frame burst for each of the 5 frames and keeps only the first frame of each, so consecutive frames are grabbed roughly 2.5 s apart instead of the configured 500 ms. The hold time is longer and the frames differ more than intended. |
-| 35 | The files (25 per burst, up to 200 for a 40-frame sweep) are uploaded one after another with no resume or offline queue; a failed upload aborts the scan and leaves it `UPLOADING`. |
-| 36 | LiDAR-equipped devices only, iOS 16.0+, portrait only. |
+| 34 | The capture mode is a compile-time constant (`AppConstants.Capture.mode`); the app cannot switch between sweep and burst at run time. |
+| 35 | The files (60 for a 12-frame sweep, 25 for a burst) are uploaded up to 6 at a time with no resume or offline queue; a failed upload aborts the scan and leaves it `UPLOADING`. |
+| 36 | LiDAR-equipped iPhones only (checked at runtime, no longer declared in `UIRequiredDeviceCapabilities`), iOS 16.0+, portrait only. |
 | 37 | The product is not validated or cleared as a medical device. The app and diagrams state that the numbers are informational only. |
 
 ### Volume and multi-view depth
@@ -1229,7 +1242,9 @@ This is a proof of concept. The items below describe the implemented behaviour; 
 | # | Limitation |
 |---|------------|
 | 38 | `volume_ml` is an **estimate**, flagged `isEstimate: true`. Its thresholds (7 mm depth, 80 % of the wound with depth) come from about 20 phantom scans, not from clinical data. For depths under 7 mm and LiDAR-only depth, volume is most likely underestimated (`confidence: low`). |
-| 39 | **The iOS app does not produce sweeps or send camera poses**: it captures 5-frame bursts, so the multi-view refinement does not run for app scans and volume is LiDAR-only. The app also does not decode or display `volume_ml` or `volume_estimate`. |
+| 39 | The sweep depends on the operator: a smooth ~8 cm sideways slide with the wound kept in the circle. The app rejects a sweep under 4 cm; between 4 and 8 cm, or with fast motion, it is accepted but stereo may be skipped or less reliable (the backend needs 8-150 mm of baseline). |
+| 43 | The capture-guidance window (25-40 cm) is marked in the source as **provisional**: it rests on phantom tests in which LiDAR read about 1.3x too far at 15 cm, and on plate scans that measured well at 25-28 cm. Tilt is deliberately not enforced because a correct, perpendicular capture of a vertical surface reads 70-90 degrees. |
+| 44 | The scan counter in the results header is stored only on the device (`UserDefaults`) and is unrelated to the `scanId`. |
 | 40 | Multi-view stereo needs frames 8-150 mm apart with enough texture and a flat surround to calibrate scale against LiDAR (at most 25 % rescale). If fewer than two usable views exist, or the result is implausible (depth over 0.8x the wound width), LiDAR depth is kept, recorded in `meta.quality.multiview`. |
 | 41 | The stereo refinement has been validated only on synthetic sweeps and phantom plates, never on real wounds. It increases COMPUTE time and memory (300 s / 4096 MB), and can be disabled with the `MULTIVIEW_DEPTH=0` Lambda environment variable. |
 | 42 | The containing-mask "rim rule" in SEGMENT is implemented but disabled (`RIM_RULE_ENABLED = False`) pending client confirmation of how a raised wound edge should be measured. |
