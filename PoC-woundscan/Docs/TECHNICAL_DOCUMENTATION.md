@@ -200,12 +200,15 @@ Both buckets and the log groups use `RemovalPolicy.DESTROY`; the buckets also se
 
 // Response (application/json)
 { "masks": ["<base64 PNG, 0/255, same size as input>", "..."], "scores": [0.97, 0.91, 0.88],
-  "size": [w, h], "seconds": 4.2 }
+  "size": [w, h], "seconds": 4.2,
+  "cached": false, "encodeSeconds": 3.9, "decodeSeconds": 0.3, "threads": 4 }
 ```
+
+**Image-embedding cache and thread sizing.** The ViT-B image encoder accounts for about 97 % of the cost of a call, and SEGMENT prompts SAM twice on the same image (centre prompt, then the located prompt with negative points). The handler therefore caches the image embedding in process memory, keyed by the SHA-1 of the image bytes (4 entries, least recently used evicted first). A repeat call on the same image runs only the prompt encoder and mask decoder and returns `cached: true`; masks and scores are identical to an uncached call. The endpoint runs one model-server worker, so consecutive calls that reach the same warm container share the cache, while a call routed to another container simply recomputes (same result, slower). `encodeSeconds` and `decodeSeconds` split the call time, and `threads` reports the PyTorch thread count. That count comes from the container's CPU quota (cgroup v2 `cpu.max`, then cgroup v1, then the CPU affinity) instead of the host core count, which oversubscribed threads on a quota-limited serverless container; set the environment variable `SAM_THREADS` to override it. The commit that introduced this reports, for the deployed endpoint, a second call on the same image dropping from about 14 s to 0.5 s, the encoder from 14 s to 10.4 s, and the SEGMENT step from about 22 s to 12.6 s; these figures were not re-measured for this document.
 
 The Hugging Face inference toolkit JSON-encodes the `(body, content_type)` tuple returned by `transform_fn` as a two-item list; `segmentation._unwrap` accepts that form, a JSON string, or a plain dict.
 
-The model artifact (`Backend/sagemaker/sam/build/model.tar.gz`, ~375 MB) is **not in the repository**: `build_model.py` downloads `config.json`, `preprocessor_config.json` and `model.safetensors` from Hugging Face and packs them with `code/inference.py`. CDK uploads the tarball as an asset.
+The model artifact (`Backend/sagemaker/sam/build/model.tar.gz`, ~375 MB) is **not in the repository** (it is too large and `build/` is git-ignored; see [Build the SAM model artifact](#build-the-sam-model-artifact-required-before-any-cdk-command)): `build_model.py` downloads `config.json`, `preprocessor_config.json` and `model.safetensors` from Hugging Face and packs them with `code/inference.py`. CDK uploads the tarball as an asset.
 
 ### Event-Driven Components
 
@@ -262,7 +265,7 @@ SEGMENT is a two-pass process: SAM proposes masks, a **wound locator** finds whe
 1. **First SAM pass.** Prompt = the image centre (`w/2, h/2`), one positive point, `multimask_output: true` (read timeout 120 s, one SDK attempt; retries are left to Step Functions).
 2. **Locate the container.** From SAM's first-pass masks (and the holes in its background masks, all at 1/4 resolution) the locator picks the *container*: the plate or skin region the wound sits on. It must cover 2 %-60 % of the frame, have solidity of at least 0.85 and an aspect ratio of at most 2.5, and not touch the image border.
 3. **Locate the wound on the container.** Inside the container (eroded to stay off its rim) it builds a saliency map from the colour difference against the surface median (specular glare is suppressed) plus LiDAR relief against a robust quadratic surface fit, weighted toward the container centre. Fragments within 3 locator pixels are merged. A candidate region must cover 0.4 %-60 % of the container, have an aspect ratio of at most 3.5 (rejects scale bars, text and plate edges) and a mean colour difference of at least 0.30 (rejects relief-only blobs such as engraved marks or LiDAR noise).
-4. **Second SAM pass** (when a region was located). The prompt moves to a point deep inside the located region, with up to four negative points on the container away from it. The final mask is the SAM mask (from both passes) with the best overlap with the located region (`method = sam_vit_b_located`). Masks are rejected if they are most of the container (over 60 %), touch the border, or spill off the container. A mask is accepted if its IoU with the region is at least 0.20, or if it holds at least 70 % of the region without growing beyond 6x its area. When the best-IoU mask covers under 90 % of the region, a fuller mask (at least 95 % cover, at most 3x the area, SAM score not lower) is preferred. Finally, if a mask that contains the pick (at least 95 %), is at least 10 % larger, is at most 3x the seed area and has a SAM score at least 0.05 higher exists, it replaces the pick; this captures a differently coloured part of the wound, such as slough beside granulation, that the seed missed. A "rim rule" that would report only the wound bed inside a coloured peri-wound rim is implemented but **disabled** (`RIM_RULE_ENABLED = False`) until the definition is confirmed with the client.
+4. **Second SAM pass** (when a region was located). The prompt moves to a point deep inside the located region, with up to four negative points on the container away from it. The endpoint reuses the cached embedding of the same image (see [SAM endpoint contract](#component-descriptions)), so this pass is much cheaper than the first. The final mask is the SAM mask (from both passes) with the best overlap with the located region (`method = sam_vit_b_located`). Masks are rejected if they are most of the container (over 60 %), touch the border, or spill off the container. A mask is accepted if its IoU with the region is at least 0.20, or if it holds at least 70 % of the region without growing beyond 6x its area. When the best-IoU mask covers under 90 % of the region, a fuller mask (at least 95 % cover, at most 3x the area, SAM score not lower) is preferred. Finally, if a mask that contains the pick (at least 95 %), is at least 10 % larger, is at most 3x the seed area and has a SAM score at least 0.05 higher exists, it replaces the pick; this captures a differently coloured part of the wound, such as slough beside granulation, that the seed missed. A "rim rule" that would report only the wound bed inside a coloured peri-wound rim is implemented but **disabled** (`RIM_RULE_ENABLED = False`) until the definition is confirmed with the client.
 5. **No agreeing mask.** If a region was located but no SAM mask matches it, the step fails with `Could not confirm the wound outline: segmentation and the wound locator disagree`, instead of reporting numbers the model does not confirm.
 6. **No region located.** If the container was found but no wound on it, SAM is prompted again at the container centre (not the image centre, which may sit on a scale bar). The mask is then chosen as before: it contains the prompt, covers 0.05 %-50 % of the frame and touches the border on under 5 % of its perimeter, ranked by SAM score (`method = sam_vit_b`).
 7. **Clean-up and fallback.** Open/close, the component at the prompt, and hole filling are applied. If the endpoint raises an error and `retryCount < 2`, the error is re-raised so Step Functions retries. On the last attempt, or if SAM returned no plausible mask, or the endpoint is not configured, the **depth fallback** runs: fit a plane to an annulus around the centre (0.15-0.40 of the image size; RMSE at most 1.5 mm), take pixels recessed more than 1.2 mm, accept only if the region is 0.05 %-12 % of the frame (`method = depth_fallback`).
@@ -1006,20 +1009,39 @@ aws apigatewayv2 get-apis --region us-east-1 \
 
 ---
 
+### Build the SAM model artifact (required before any `cdk` command)
+
+`model.tar.gz` is **not versioned** because of its size (~375 MB), and `build/` is git-ignored, so every fresh clone lacks it. Without the file, `AIMLStack` throws `SAM model artifact not found` while the CDK app is being synthesized, which makes **every** `cdk` command that synthesizes the app (`cdk diff`, `cdk synth`, `cdk deploy`) fail, not only the deployment of that stack.
+
+1. Change into the `PoC-woundscan` folder (the repository folder that contains `Backend/`, `IaC/` and `Docs/`).
+2. Run:
+
+   ```bash
+   python3 Backend/sagemaker/sam/build_model.py
+   ```
+
+3. Wait for it to finish. It downloads `config.json`, `preprocessor_config.json` and `model.safetensors` (~375 MB) from Hugging Face into `Backend/sagemaker/sam/build/model/`, then packs them with `code/inference.py` into `Backend/sagemaker/sam/build/model.tar.gz`. It uses only the Python standard library and needs network access.
+4. Run the CDK commands from `IaC/` as usual (`cdk diff -c environment=poc`); they no longer fail on the missing artifact.
+
+Notes:
+
+- Run it once per clone. Files already downloaded to `build/model/` are reused, so a second run only repacks the tarball.
+- Run it **again after editing `Backend/sagemaker/sam/code/inference.py`**: the handler is packed inside the tarball, so a change is deployed only after the tarball is rebuilt and `AIMLStack` is deployed.
+- The script writes next to its own location, and CDK looks for the file at `modelArtifactPath` in `IaC/lib/config/poc.ts` (`Backend/sagemaker/sam/build/model.tar.gz`, resolved from `PoC-woundscan`), so both end up at the same place. Running it from `PoC-woundscan` keeps the command identical to the one in this guide.
+
 ### First Deployment
 
 ```bash
+# 0. From PoC-woundscan: build the SAM model artifact first (see the section above)
+python3 Backend/sagemaker/sam/build_model.py
+
 cd IaC
 npm install
 
-# 1. Build the SAM model artifact (once; downloads ~375 MB from Hugging Face)
-python3 ../Backend/sagemaker/sam/build_model.py
-#    -> Backend/sagemaker/sam/build/model.tar.gz   (AIMLStack refuses to synthesize without it)
-
-# 2. Bootstrap CDK in the account/region (once per account/region)
+# 1. Bootstrap CDK in the account/region (once per account/region)
 cdk bootstrap aws://962524581373/us-east-1 -c environment=poc
 
-# 3. Review and deploy all stacks (CDK orders them by dependency)
+# 2. Review and deploy all stacks (CDK orders them by dependency)
 cdk diff   -c environment=poc
 cdk deploy --all -c environment=poc
 ```
@@ -1039,7 +1061,7 @@ Notes:
 | State machine definition | `cdk deploy StepFunctionsStack -c environment=poc` |
 | Guardrail wording | Edit `bedrock.ts`, add a new `CfnGuardrailVersion` (v3) and point `guardrailVersion` to it; `cdk deploy AIMLStack -c environment=poc` |
 | Narration models | Edit `ai.narration.modelIds` in `poc.ts`; deploy `ComputeStack` |
-| SAM handler or model | Edit `inference.py`, re-run `build_model.py`, deploy `AIMLStack` |
+| SAM handler or model | Edit `inference.py`, re-run `python3 Backend/sagemaker/sam/build_model.py` from `PoC-woundscan`, then `cdk deploy AIMLStack -c environment=poc` |
 | Hard-coded names in `api_handler` / `upload_coordinator` | Edit the constants and deploy `ComputeStack` |
 
 ### Operating the Environment
@@ -1137,7 +1159,7 @@ The script performs `POST /scans`, uploads the files, polls `/status` every 5 s 
 
 | Symptom | Likely cause | Resolution |
 |---------|--------------|------------|
-| `cdk deploy` fails with `SAM model artifact not found` | `model.tar.gz` not built | Run `python3 Backend/sagemaker/sam/build_model.py` |
+| `cdk diff`, `cdk synth` or `cdk deploy` fails with `SAM model artifact not found` | `model.tar.gz` is not versioned and has not been built on this machine | From `PoC-woundscan`, run `python3 Backend/sagemaker/sam/build_model.py`, then repeat the CDK command |
 | `Environment must be specified` | Missing context | Add `-c environment=poc` |
 | Layer bundling error | No local `python3`/`pip`, no network, no Docker | Install them or set `PYTHON`; otherwise start Docker |
 | Scan stays `UPLOADING` | Fewer than 5 x `frameCount` files uploaded (25 for a burst, 60 for the app's sweep), presigned URLs older than 1 h, or S3 events not reaching SQS | `aws s3 ls` the frames prefix; check coordinator logs and DLQ |
@@ -1222,7 +1244,7 @@ This is a proof of concept. The items below describe the implemented behaviour; 
 
 | # | Limitation |
 |---|------------|
-| 29 | SageMaker Serverless cold starts take 30-90 s, with `maxConcurrency` 2 and 6144 MB (the serverless maximum). Throughput is limited to a few concurrent scans. |
+| 29 | SageMaker Serverless cold starts take 30-90 s, with `maxConcurrency` 2 and 6144 MB (the serverless maximum). Throughput is limited to a few concurrent scans. The SAM image-embedding cache lives in each container's memory (4 images), so it speeds up the second SAM call of a scan only when both calls reach the same warm container; after a cold start or a routing change the second call costs as much as the first. |
 | 30 | The state machine times out at 900 s. |
 | 31 | **No monitoring:** no CloudWatch alarms (including on the DLQ), dashboards or X-Ray tracing are configured. |
 | 32 | Single account and region; no disaster-recovery configuration. |
